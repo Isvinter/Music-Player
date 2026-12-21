@@ -438,6 +438,7 @@ mod tests {
             position_secs: 0.0,
             duration_secs: None,
             playing: false,
+            draining: false,
             volume: 1.0,
             shuffle: false,
             repeat: Repeat::Off,

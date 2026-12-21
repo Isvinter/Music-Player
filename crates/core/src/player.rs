@@ -54,6 +54,13 @@ pub trait PlaybackEngine {
     /// Whether the current track has fully played out (decoder at end of
     /// stream *and* buffered samples drained). `false` with no track.
     fn is_finished(&self) -> bool;
+    /// Whether the decoder has reached the end of the stream while
+    /// buffered samples may still drain (`is_playing` already `false`,
+    /// `is_finished` not yet `true`). `false` with no track and while
+    /// paused. Callers polling lazily must keep polling in this phase,
+    /// otherwise the automatic advance in [`Player::state`] never runs
+    /// until the next input event.
+    fn is_decoder_finished(&self) -> bool;
     /// Sets the volume; callers pass an already-clamped value.
     fn set_volume(&mut self, volume: f32);
     /// Replaces the equalizer.
@@ -127,6 +134,10 @@ impl PlaybackEngine for OutputEngine {
         self.lock_source().is_finished()
     }
 
+    fn is_decoder_finished(&self) -> bool {
+        self.lock_source().is_decoder_finished()
+    }
+
     fn set_volume(&mut self, volume: f32) {
         self.output.set_volume(volume);
     }
@@ -152,6 +163,13 @@ pub struct PlayerState {
     pub position_secs: f64,
     pub duration_secs: Option<f64>,
     pub playing: bool,
+    /// A track is loaded, its decoder reached the end of the stream,
+    /// but the buffered tail is still draining (`playing` is already
+    /// `false`, `is_finished` not yet `true`). Callers must keep
+    /// polling [`Player::state`] while this is `true`, otherwise the
+    /// automatic advance never runs until the next input event.
+    /// `false` when paused, so pausing keeps the GUI idle.
+    pub draining: bool,
     pub volume: f32,
     pub shuffle: bool,
     pub repeat: Repeat,
@@ -354,13 +372,23 @@ impl Player {
 
     /// Current transport state. Polling `is_finished()` here advances
     /// automatically (repeat-one restarts, repeat-all wraps, repeat-off
-    /// stops), so callers should invoke this while playing to drive
-    /// track changes. `message` is consumed by the first call that
+    /// stops), so callers should invoke this while playing *and* while
+    /// `draining` (decoder finished, buffered tail still playing out):
+    /// `playing` is already `false` in the latter phase, so gating the
+    /// poll on `playing` alone would freeze the advance until the next
+    /// input event. `message` is consumed by the first call that
     /// reports it.
     pub fn state(&mut self) -> PlayerState {
-        self.advance_if_finished();
+        let advanced = self.advance_if_finished();
         let current_track = self.current_track.clone();
         let has_track = current_track.is_some();
+        let playing = has_track && self.engine.is_playing();
+        // Only when no advance happened in this call can the current
+        // track still be draining: an advance either started a fresh
+        // track (decoder not finished) or stopped (no track). Checking
+        // `is_finished` again here would race the audio thread draining
+        // the ring between the two checks and could drop the polling.
+        let draining = !advanced && has_track && !playing && self.engine.is_decoder_finished();
         PlayerState {
             current_track,
             position_secs: if has_track {
@@ -373,7 +401,8 @@ impl Player {
             } else {
                 None
             },
-            playing: has_track && self.engine.is_playing(),
+            playing,
+            draining,
             volume: self.volume,
             shuffle: self.shuffle,
             repeat: self.repeat,
@@ -383,16 +412,18 @@ impl Player {
 
     /// Automatic advance when the engine reports the track fully played
     /// out. `queue.next(true)` honours Repeat::One (restart) and
-    /// Repeat::All (wrap); `None` means the queue ended.
-    fn advance_if_finished(&mut self) {
+    /// Repeat::All (wrap); `None` means the queue ended. Returns
+    /// whether an advance (start or stop) happened in this call.
+    fn advance_if_finished(&mut self) -> bool {
         if self.current_track.is_none() || !self.engine.is_finished() {
-            return;
+            return false;
         }
         let Some(id) = self.queue.next(true) else {
             self.stop_current();
-            return;
+            return true;
         };
         self.start_playable(id, |queue| queue.next(true), &HashSet::new());
+        true
     }
 
     fn stop_current(&mut self) {
@@ -517,7 +548,11 @@ mod tests {
         fail_paths: HashSet<PathBuf>,
         playing: bool,
         loaded: bool,
+        /// Decoder reached end of stream, ring may still hold samples.
+        decoder_finished: bool,
+        /// Ring fully drained after end of stream.
         finished: bool,
+        paused: bool,
         position: f64,
         duration: Option<f64>,
         volume: f32,
@@ -534,7 +569,9 @@ mod tests {
                 fail_paths: HashSet::new(),
                 playing: false,
                 loaded: false,
+                decoder_finished: false,
                 finished: false,
+                paused: false,
                 position: 0.0,
                 duration: Some(180.0),
                 volume: 1.0,
@@ -565,7 +602,16 @@ mod tests {
 
     fn mark_finished(state: &Arc<Mutex<MockInner>>) {
         let mut inner = lock(state);
+        inner.decoder_finished = true;
         inner.finished = true;
+        inner.playing = false;
+    }
+
+    /// Decoder at end of stream but buffered samples still draining:
+    /// `is_playing` already false, `is_finished` not yet true.
+    fn mark_decoder_finished(state: &Arc<Mutex<MockInner>>) {
+        let mut inner = lock(state);
+        inner.decoder_finished = true;
         inner.playing = false;
     }
 
@@ -584,7 +630,9 @@ mod tests {
             inner.played.push(path.to_path_buf());
             inner.playing = true;
             inner.loaded = true;
+            inner.decoder_finished = false;
             inner.finished = false;
+            inner.paused = false;
             inner.position = 0.0;
             Ok(())
         }
@@ -593,6 +641,7 @@ mod tests {
             let mut inner = lock(&self.state);
             if inner.loaded {
                 inner.playing = false;
+                inner.paused = true;
             }
         }
 
@@ -600,6 +649,7 @@ mod tests {
             let mut inner = lock(&self.state);
             if inner.loaded {
                 inner.playing = true;
+                inner.paused = false;
             }
         }
 
@@ -607,7 +657,9 @@ mod tests {
             let mut inner = lock(&self.state);
             inner.playing = false;
             inner.loaded = false;
+            inner.decoder_finished = false;
             inner.finished = false;
+            inner.paused = false;
             inner.position = 0.0;
             inner.stops += 1;
         }
@@ -649,6 +701,11 @@ mod tests {
         fn is_finished(&self) -> bool {
             let inner = lock(&self.state);
             inner.finished && inner.loaded
+        }
+
+        fn is_decoder_finished(&self) -> bool {
+            let inner = lock(&self.state);
+            inner.decoder_finished && inner.loaded && !inner.paused
         }
 
         fn set_volume(&mut self, volume: f32) {
@@ -939,6 +996,63 @@ mod tests {
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert_eq!(lock(&state).played, vec![first, second]);
+    }
+
+    #[test]
+    fn state_meldet_draining_waehrend_des_auslaufenden_schwanzes_und_geht_dann_weiter() {
+        // Regression: `playing` geht false, sobald der Decoder am
+        // Stream-Ende ist, waehrend der Ringpuffer noch entleert wird.
+        // Die GUI darf in dieser Phase nicht auf Repaints verzichten,
+        // sonst wird `state()` nie wieder aufgerufen und der naechste
+        // Titel startet erst bei der naechsten Eingabe.
+        let dir = temp_dir();
+        let first = existing_file(&dir.path, "First.mp3");
+        let second = existing_file(&dir.path, "Second.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&first));
+        playlist.add(track_at(&second));
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        assert!(player.state().playing);
+        assert!(!player.state().draining);
+
+        mark_decoder_finished(&state);
+        let snapshot = player.state();
+        assert_eq!(snapshot.current_track.unwrap().title, "First");
+        assert!(!snapshot.playing);
+        assert!(
+            snapshot.draining,
+            "draining tail must keep the GUI polling so the advance happens without input"
+        );
+
+        mark_finished(&state);
+        let snapshot = player.state();
+        assert_eq!(snapshot.current_track.unwrap().title, "Second");
+        assert!(snapshot.playing);
+        assert!(!snapshot.draining);
+    }
+
+    #[test]
+    fn state_meldet_kein_draining_wenn_pausiert() {
+        let dir = temp_dir();
+        let track = existing_file(&dir.path, "Song.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&track));
+
+        let (engine, _state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        player.pause();
+
+        let snapshot = player.state();
+        assert_eq!(snapshot.current_track.unwrap().title, "Song");
+        assert!(!snapshot.playing);
+        assert!(
+            !snapshot.draining,
+            "a paused track must not keep the GUI repainting"
+        );
     }
 
     #[test]

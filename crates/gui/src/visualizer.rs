@@ -11,8 +11,9 @@
 //! gradient when [`App::visualizer_gradient`] is set.
 //!
 //! Repainting is driven by [`crate::app::App::ui`], which requests a
-//! repaint only while playing (about 30 fps); when paused no repaint
-//! is requested, so the last drawn bars freeze and an idle app draws
+//! repaint while playing or while the buffered tail of a finished
+//! track is still draining (about 30 fps); when paused no repaint is
+//! requested, so the last drawn bars freeze and an idle app draws
 //! nothing.
 
 use eframe::egui;

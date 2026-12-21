@@ -759,6 +759,23 @@ impl AudioSource {
         self.shared.lock().unwrap().playing
     }
 
+    /// Whether the decoder has reached the end of the stream (or an
+    /// unrecoverable decode error), regardless of whether buffered
+    /// samples still remain in the ring buffer. `false` when no track
+    /// is loaded, and while paused, so a paused buffered tail does not
+    /// look like a pending track change. This is the phase between
+    /// `is_playing` going `false` and [`AudioSource::is_finished`]
+    /// turning `true`; callers that poll lazily (e.g. on GUI frames)
+    /// must keep polling in this phase or the next track never starts
+    /// until the next input event.
+    pub fn is_decoder_finished(&self) -> bool {
+        if self.paused.load(Ordering::SeqCst) {
+            return false;
+        }
+        let state = self.shared.lock().unwrap();
+        state.finished && state.sample_rate != 0
+    }
+
     /// Whether the current track has fully played out: the decoder
     /// reached the end of the stream *and* the ring buffer has been
     /// drained by [`AudioSource::read_samples`]. `false` when no track is
@@ -1078,6 +1095,10 @@ mod tests {
     fn audio_source_is_finished_nur_nach_entleerung_des_ringpuffers() {
         let mut source = AudioSource::new();
         assert!(!source.is_finished(), "no track loaded yet");
+        assert!(
+            !source.is_decoder_finished(),
+            "no track loaded yet: decoder has not finished"
+        );
 
         source.play(&fixture_path()).expect("play should succeed");
         // Nothing has been consumed, so the ring holds samples: not
@@ -1101,8 +1122,42 @@ mod tests {
         }
         assert!(total > 0, "expected samples while draining");
         assert!(source.is_finished(), "ring drained after EOF");
+        assert!(
+            source.is_decoder_finished(),
+            "decoder reached end of stream once the ring is drained"
+        );
 
         source.stop();
         assert!(!source.is_finished(), "stopped track is not finished");
+        assert!(
+            !source.is_decoder_finished(),
+            "stopped track: decoder has not finished"
+        );
+    }
+
+    #[test]
+    fn audio_source_decoder_finished_wird_vor_entleerung_des_ringpuffers_true() {
+        let mut source = AudioSource::new();
+        source.play(&fixture_path()).expect("play should succeed");
+
+        // Poll without consuming more than a small chunk per round: the
+        // decoder fills the ring faster than the test drains it, so the
+        // first observation of `is_decoder_finished` must still find
+        // buffered samples (unlike `is_finished`).
+        let mut out = vec![0.0_f32; 1024];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !source.is_decoder_finished() && Instant::now() < deadline {
+            if source.read_samples(&mut out) == 0 && !source.is_decoder_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            source.is_decoder_finished(),
+            "decoder should reach end of stream"
+        );
+        assert!(
+            !source.is_finished(),
+            "ring still holds the buffered tail when the decoder finishes"
+        );
     }
 }

@@ -104,6 +104,10 @@ impl PlaybackEngine for NullEngine {
         false
     }
 
+    fn is_decoder_finished(&self) -> bool {
+        false
+    }
+
     fn set_volume(&mut self, _volume: f32) {}
     fn set_eq(&mut self, _eq: &Equalizer) {}
 }
@@ -462,11 +466,16 @@ impl eframe::App for App {
         if let Some(ref message) = state.message {
             self.last_message = Some(message.clone());
         }
-        // Repaint only while playing, at about 30 fps, so the seek
-        // bar and the visualizer keep moving; idle frames are not
-        // redrawn, so paused bars freeze and idle CPU stays near
-        // zero.
-        if state.playing {
+        // Repaint while playing, at about 30 fps, so the seek bar and
+        // the visualizer keep moving — and while `draining`: the
+        // decoder is finished but the buffered tail is still playing
+        // out, so `playing` is already false while the next track
+        // still has to be started by the `state()` poll above.
+        // Gating on `playing` alone froze playback at every track
+        // change until the next mouse/keyboard input. Paused and idle
+        // frames are not redrawn, so paused bars freeze and idle CPU
+        // stays near zero.
+        if state.playing || state.draining {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
