@@ -1,5 +1,7 @@
 mod app;
+mod equalizer_panel;
 mod playlist_panel;
+mod settings_panel;
 mod transport;
 
 fn main() -> eframe::Result {

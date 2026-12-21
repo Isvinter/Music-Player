@@ -154,7 +154,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
             egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
         );
         if response.changed() {
-            app.player.set_volume(volume);
+            app.set_volume(volume);
+            // Persist the remembered volume once per gesture (click or
+            // drag release), not on every drag frame.
+            if !response.dragged() && app.remember_volume {
+                app.persist_settings();
+            }
         }
         ui.label(format!(
             "{} %",

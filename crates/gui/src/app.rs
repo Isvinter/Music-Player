@@ -1,9 +1,9 @@
 //! Application state and Layout 2.
 //!
 //! Panels: top = transport + seek + volume (plus the visualizer
-//! placeholder, Task 14), right = EQ + settings placeholders (Tasks
-//! 13/14), bottom = playlist panel (Task 12), central = current
-//! track details. All panels are `resizable(true)` with minimum sizes.
+//! placeholder, Task 14), right = EQ + settings panels (Task 13),
+//! bottom = playlist panel (Task 12), central = current track
+//! details. All panels are `resizable(true)` with minimum sizes.
 //!
 //! Playback is driven by `core::player::Player`. When no audio output
 //! device is available (e.g. headless), a no-op engine keeps the GUI
@@ -17,9 +17,12 @@ use core::equalizer::Equalizer;
 use core::output::PlayerOutput;
 use core::player::{PlaybackEngine, Player, PlayerState};
 use core::playlist::{Playlist, PlaylistStore};
+use core::presets::PresetStore;
 use eframe::egui;
 
+use crate::equalizer_panel;
 use crate::playlist_panel;
+use crate::settings_panel::{self, Settings, SettingsStore};
 use crate::transport;
 
 /// Applies the dark, compact theme: dark visuals with tighter item
@@ -109,6 +112,30 @@ pub struct App {
     pub rename_playlist_name: String,
     /// Whether the "delete playlist" confirmation dialog is open.
     pub show_delete_playlist: bool,
+    /// User EQ presets plus the default preset name (persisted inside
+    /// the settings file).
+    pub preset_store: PresetStore,
+    /// Settings persistence (JSON in the app data directory).
+    pub settings_store: SettingsStore,
+    /// Whether the last volume should be restored at startup.
+    pub remember_volume: bool,
+    /// Last volume forwarded via [`App::set_volume`]; persisted when
+    /// `remember_volume` is on.
+    pub last_volume: f32,
+    /// Last settings-save outcome, shown in the settings panel.
+    pub settings_status: Option<String>,
+    /// Last EQ preset operation outcome, shown in the EQ panel.
+    pub eq_status: Option<String>,
+    /// Name of the preset currently applied, or `None` when the gains
+    /// were adjusted manually.
+    pub selected_preset: Option<String>,
+    /// Buffer for the "save user preset" name field.
+    pub new_preset_name: String,
+    /// Buffer for the "rename user preset" name field.
+    pub rename_preset_name: String,
+    /// Whether the EQ panel shows the delete confirmation for the
+    /// selected user preset.
+    pub confirm_delete_preset: bool,
 }
 
 impl App {
@@ -129,13 +156,45 @@ impl App {
                 Some(format!("Playlists konnten nicht geladen werden: {error}")),
             ),
         };
+        // Load persisted settings; a missing file yields the defaults,
+        // a corrupt or unreadable one starts with defaults and a status
+        // message instead of crashing (mirrors the playlist load above).
+        let mut settings_status: Option<String> = None;
+        let mut selected_preset: Option<String> = None;
+        let settings_store = SettingsStore::default();
+        let settings = match settings_store.load() {
+            Ok(settings) => settings,
+            Err(crate::settings_panel::StoreError::Corrupt) => {
+                settings_status =
+                    Some("Einstellungs-Datei ist beschädigt – Standardwerte geladen.".to_owned());
+                Settings::default()
+            }
+            Err(crate::settings_panel::StoreError::Io(error)) => {
+                settings_status = Some(format!(
+                    "Einstellungen konnten nicht geladen werden: {error}"
+                ));
+                Settings::default()
+            }
+        };
+        let mut eq = Equalizer::default();
+        let mut player = player;
+        if settings.preset_store.apply_default(&mut eq) {
+            // A default preset exists; keep it selected in the EQ panel.
+            selected_preset = settings.preset_store.default_name.clone();
+        }
+        player.set_eq(&eq);
+        let mut last_volume = 1.0;
+        if settings.remember_volume {
+            player.set_volume(settings.volume);
+            last_volume = settings.volume;
+        }
         App {
             player,
             playlists,
             selected: 0,
-            eq: Equalizer::default(),
-            visualizer_bars: 32,
-            visualizer_gradient: false,
+            eq,
+            visualizer_bars: settings.visualizer_bars,
+            visualizer_gradient: settings.visualizer_gradient,
             last_message: None,
             has_output_device,
             store,
@@ -146,6 +205,16 @@ impl App {
             show_rename_playlist: false,
             rename_playlist_name: String::new(),
             show_delete_playlist: false,
+            preset_store: settings.preset_store,
+            settings_store,
+            remember_volume: settings.remember_volume,
+            last_volume,
+            settings_status,
+            eq_status: None,
+            selected_preset,
+            new_preset_name: String::new(),
+            rename_preset_name: String::new(),
+            confirm_delete_preset: false,
         }
     }
 
@@ -162,6 +231,46 @@ impl App {
                 false
             }
         }
+    }
+
+    /// Persists the current settings snapshot (visualizer options,
+    /// volume memory, preset store) atomically via
+    /// [`SettingsStore::save`]. On failure the error is stored in
+    /// `settings_status` and `false` is returned.
+    pub fn persist_settings(&mut self) -> bool {
+        let settings = Settings {
+            visualizer_bars: self.visualizer_bars,
+            visualizer_gradient: self.visualizer_gradient,
+            remember_volume: self.remember_volume,
+            volume: self.last_volume,
+            preset_store: self.preset_store.clone(),
+        };
+        match self.settings_store.save(&settings) {
+            Ok(()) => true,
+            Err(error) => {
+                self.settings_status = Some(format!(
+                    "Einstellungen konnten nicht gespeichert werden: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Forwards the current EQ to the engine's DSP chain.
+    pub fn set_eq(&mut self) {
+        self.player.set_eq(&self.eq);
+    }
+
+    /// Forwards `volume` to the player and remembers it for the
+    /// "Lautstärke merken" setting. Persistence happens on the
+    /// transport slider's release, not on every drag frame.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.player.set_volume(volume);
+        self.last_volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     fn show_top_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
@@ -187,45 +296,21 @@ impl App {
             });
     }
 
-    fn show_right_panel(&self, ui: &mut egui::Ui) {
+    fn show_right_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
         egui::Panel::right("right")
             .resizable(true)
-            .default_size(300.0)
-            .min_size(200.0)
+            .default_size(320.0)
+            .min_size(220.0)
             .max_size(520.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.heading("Equalizer");
-                        ui.label(format!(
-                            "10 Bänder, aktuell: {}",
-                            self.eq
-                                .gains_db
-                                .iter()
-                                .map(|gain| format!("{gain:+.0} dB"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                        ui.label("EQ-Panel folgt in Task 13.");
+                        equalizer_panel::show(ui, self);
                         ui.add_space(12.0);
-                        ui.heading("Einstellungen");
-                        ui.label(format!(
-                            "Visualisierung: {} Balken, {}",
-                            self.visualizer_bars,
-                            if self.visualizer_gradient {
-                                "Verlauf"
-                            } else {
-                                "flach"
-                            }
-                        ));
-                        ui.label("Einstellungs-Panel folgt in Task 14.");
-                        ui.add_space(12.0);
-                        ui.label(if self.has_output_device {
-                            "Audioausgabe: verfügbar"
-                        } else {
-                            "Audioausgabe: kein Gerät (Geräte-Engine ersetzt durch Null-Engine)"
-                        });
+                        ui.separator();
+                        ui.add_space(8.0);
+                        settings_panel::show(ui, self, state);
                     });
             });
     }
@@ -292,7 +377,7 @@ impl eframe::App for App {
         }
 
         self.show_top_panel(ui, &state);
-        self.show_right_panel(ui);
+        self.show_right_panel(ui, &state);
         self.show_bottom_panel(ui, &state);
         self.show_central_panel(ui, &state);
     }

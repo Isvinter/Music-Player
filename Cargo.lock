@@ -1496,8 +1496,11 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "core",
+ "dirs",
  "eframe",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
