@@ -97,12 +97,17 @@ pub fn play_pause_icon(playing: bool) -> &'static str {
     }
 }
 
+/// Shuffle icon: a plain text glyph, not a coloured emoji.
+pub fn shuffle_icon() -> &'static str {
+    "⇄"
+}
+
 /// Icon for the repeat button. `Repeat::One` gets a superscript `1`
 /// so it is distinguishable from `Repeat::All` by icon alone.
 pub fn repeat_icon(repeat: Repeat) -> &'static str {
     match repeat {
-        Repeat::One => "🔁¹",
-        Repeat::Off | Repeat::All => "🔁",
+        Repeat::One => "↻¹",
+        Repeat::Off | Repeat::All => "↻",
     }
 }
 
@@ -115,12 +120,34 @@ pub fn repeat_is_active(repeat: Repeat) -> bool {
 /// bar: the row is not scaled to the panel width.
 const TRANSPORT_BUTTON_SIZE: egui::Vec2 = egui::vec2(72.0, 36.0);
 
-/// Width of the seek slider inside a row of `available_width`: the
-/// row keeps a time label at each end (48 px each) plus spacing, and
-/// the slider takes everything in between, so it spans the full
-/// panel width instead of staying at egui's 100 px default.
-pub fn seek_slider_width(available_width: f32) -> f32 {
-    (available_width - 2.0 * 48.0 - 2.0 * 6.0).max(50.0)
+/// Width of the seek slider inside a row of `available_width`, given
+/// the *measured* widths of the time labels at both ends and the
+/// horizontal item spacing: the slider takes everything in between,
+/// so the space left and right of it is exactly symmetric and it
+/// spans the full panel width instead of staying at egui's 100 px
+/// default.
+pub fn seek_slider_width_for(
+    available_width: f32,
+    left_label_width: f32,
+    right_label_width: f32,
+    item_spacing: f32,
+) -> f32 {
+    (available_width - left_label_width - right_label_width - 2.0 * item_spacing).max(50.0)
+}
+
+/// Measures the width `text` takes in the body font, so layout
+/// reserves exactly as much space for it as it will occupy.
+fn measure_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_default();
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font_id, egui::Color32::WHITE)
+        .size()
+        .x
 }
 
 fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
@@ -136,7 +163,12 @@ fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
 pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let enabled = enabled_for(app, state);
     let has_track = state.current_track.is_some();
-    ui.horizontal_centered(|ui| {
+    // `horizontal_centered` does not centre here (it anchors at the
+    // left edge of the allocate_ui child), so centre the fixed-width
+    // group explicitly with a leading space.
+    ui.horizontal(|ui| {
+        let group_width = 3.0 * TRANSPORT_BUTTON_SIZE.x + 2.0 * ui.spacing().item_spacing.x;
+        ui.add_space(((ui.available_width() - group_width) / 2.0).max(0.0));
         if ui
             .add_enabled(
                 enabled.previous,
@@ -181,10 +213,18 @@ pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let duration = state.duration_secs.unwrap_or(0.0);
     // egui sizes a slider at `spacing.slider_width` (100 px default)
     // and does not stretch it in a horizontal layout, so set the
-    // width for this row explicitly.
-    let slider_width = seek_slider_width(ui.available_width());
+    // width for this row explicitly — from the *measured* label
+    // widths, so left and right keep exactly the same space.
+    let left_text = format_time(state.position_secs);
+    let right_text = format_time(duration);
+    let slider_width = seek_slider_width_for(
+        ui.available_width(),
+        measure_text_width(ui, &left_text),
+        measure_text_width(ui, &right_text),
+        ui.spacing().item_spacing.x,
+    );
     ui.horizontal(|ui| {
-        ui.label(format_time(state.position_secs));
+        ui.label(left_text);
         ui.spacing_mut().slider_width = slider_width;
         let mut seek = state.position_secs;
         let response = ui.add_enabled(
@@ -200,7 +240,7 @@ pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if response.drag_stopped() || (response.changed() && !response.dragged()) {
             app.player.seek(seek);
         }
-        ui.label(format_time(duration));
+        ui.label(right_text);
     });
 }
 
@@ -215,38 +255,49 @@ pub fn show_volume_column(
     slider_height: f32,
 ) {
     let enabled = enabled_for(app, state);
-    ui.allocate_ui(egui::vec2(width, slider_height + 36.0), |ui| {
-        ui.label("🔊");
-        ui.allocate_ui(egui::vec2(width, slider_height), |ui| {
-            let mut volume = state.volume;
-            let response = ui.add_enabled(
-                enabled.volume,
-                egui::Slider::new(&mut volume, 0.0..=1.0)
-                    .vertical()
-                    .show_value(false),
+    // `allocate_ui` inherits the caller's layout (horizontal in the
+    // EQ slider row), so force a top-down layout here — otherwise
+    // label, slider and % end up side by side.
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, slider_height + 36.0),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.label("Vol.");
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, slider_height),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    let mut volume = state.volume;
+                    let response = ui.add_enabled(
+                        enabled.volume,
+                        egui::Slider::new(&mut volume, 0.0..=1.0)
+                            .vertical()
+                            .show_value(false),
+                    );
+                    if response.changed() {
+                        app.set_volume(volume);
+                        // A plain click jumps the value without dragging:
+                        // persist it right away. (During a drag `changed()`
+                        // fires on every frame with `dragged()` true, so do
+                        // not persist there.)
+                        if !response.dragged() && app.remember_volume {
+                            app.persist_settings();
+                        }
+                    }
+                    // On the release frame the value is already final, so
+                    // `changed()` is false; persist the dragged-to volume
+                    // here, once per gesture instead of on every drag frame.
+                    if response.drag_stopped() && app.remember_volume {
+                        app.persist_settings();
+                    }
+                    ui.label(format!(
+                        "{} %",
+                        (volume.clamp(0.0, 1.0) * 100.0).round() as u32
+                    ));
+                },
             );
-            if response.changed() {
-                app.set_volume(volume);
-                // A plain click jumps the value without dragging:
-                // persist it right away. (During a drag `changed()`
-                // fires on every frame with `dragged()` true, so do
-                // not persist there.)
-                if !response.dragged() && app.remember_volume {
-                    app.persist_settings();
-                }
-            }
-            // On the release frame the value is already final, so
-            // `changed()` is false; persist the dragged-to volume
-            // here, once per gesture instead of on every drag frame.
-            if response.drag_stopped() && app.remember_volume {
-                app.persist_settings();
-            }
-            ui.label(format!(
-                "{} %",
-                (volume.clamp(0.0, 1.0) * 100.0).round() as u32
-            ));
-        });
-    });
+        },
+    );
 }
 
 /// Shuffle and repeat stacked vertically in one column next to the
@@ -260,38 +311,53 @@ pub fn show_mode_toggles(
     slider_height: f32,
 ) {
     let enabled = enabled_for(app, state);
-    ui.allocate_ui(egui::vec2(width, slider_height + 36.0), |ui| {
-        ui.add_space(16.0);
-        if ui
-            .add_enabled(
-                enabled.shuffle,
-                egui::Button::new("🔀")
-                    .min_size(egui::vec2(width, 36.0))
-                    .selected(state.shuffle),
-            )
-            .on_hover_text(if state.shuffle {
-                "Shuffle aus"
-            } else {
-                "Shuffle ein"
-            })
-            .clicked()
-        {
-            app.player.set_shuffle(!state.shuffle);
-        }
-        ui.add_space((slider_height - 72.0).max(0.0));
-        if ui
-            .add_enabled(
-                enabled.repeat,
-                egui::Button::new(repeat_icon(state.repeat))
-                    .min_size(egui::vec2(width, 36.0))
-                    .selected(repeat_is_active(state.repeat)),
-            )
-            .on_hover_text(repeat_label(state.repeat))
-            .clicked()
-        {
-            app.player.set_repeat(next_repeat(state.repeat));
-        }
-    });
+    // Force top-down: `allocate_ui` would inherit the caller's
+    // horizontal layout and place the buttons side by side.
+    // Neutral fills instead of egui's selection colour.
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, slider_height + 36.0),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.add_space(16.0);
+            let shuffle_resp = ui
+                .add_enabled(
+                    enabled.shuffle,
+                    egui::Button::new(shuffle_icon())
+                        .min_size(egui::vec2(width, 36.0))
+                        .selected(state.shuffle)
+                        .fill(if state.shuffle {
+                            egui::Color32::from_rgb(80, 80, 92)
+                        } else {
+                            egui::Color32::from_rgb(45, 45, 52)
+                        }),
+                )
+                .on_hover_text(if state.shuffle {
+                    "Shuffle aus"
+                } else {
+                    "Shuffle ein"
+                });
+            ui.add_space((slider_height - 72.0).max(0.0));
+            let repeat_resp = ui
+                .add_enabled(
+                    enabled.repeat,
+                    egui::Button::new(repeat_icon(state.repeat))
+                        .min_size(egui::vec2(width, 36.0))
+                        .selected(repeat_is_active(state.repeat))
+                        .fill(if repeat_is_active(state.repeat) {
+                            egui::Color32::from_rgb(80, 80, 92)
+                        } else {
+                            egui::Color32::from_rgb(45, 45, 52)
+                        }),
+                )
+                .on_hover_text(repeat_label(state.repeat));
+            if shuffle_resp.clicked() {
+                app.player.set_shuffle(!state.shuffle);
+            }
+            if repeat_resp.clicked() {
+                app.player.set_repeat(next_repeat(state.repeat));
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -338,9 +404,10 @@ mod tests {
 
     #[test]
     fn repeat_symbol_unterscheidet_eins_von_alle_und_aus() {
-        assert_eq!(repeat_icon(Repeat::Off), "🔁");
-        assert_eq!(repeat_icon(Repeat::All), "🔁");
-        assert_eq!(repeat_icon(Repeat::One), "🔁¹");
+        assert_eq!(shuffle_icon(), "⇄");
+        assert_eq!(repeat_icon(Repeat::Off), "↻");
+        assert_eq!(repeat_icon(Repeat::All), "↻");
+        assert_eq!(repeat_icon(Repeat::One), "↻¹");
         assert!(!repeat_is_active(Repeat::Off));
         assert!(repeat_is_active(Repeat::All));
         assert!(repeat_is_active(Repeat::One));
@@ -352,10 +419,11 @@ mod tests {
     }
 
     #[test]
-    fn seek_slider_dehnt_sich_auf_die_verfuegbare_breite() {
-        // Zwei Zeitangaben (je 48 px) plus zwei Abstände (je 6 px).
-        assert_eq!(seek_slider_width(1134.0), 1026.0);
-        assert_eq!(seek_slider_width(120.0), 50.0);
+    fn seek_slider_dehnt_sich_symmetrisch_zwischen_den_zeiten() {
+        // Gemessene Label-Breiten (25.2 px) plus zwei Abstände (je 6 px):
+        // links und rechts bleibt exakt gleich viel Platz.
+        assert!((seek_slider_width_for(1134.0, 25.2, 25.2, 6.0) - 1071.6).abs() < 0.01);
+        assert_eq!(seek_slider_width_for(60.0, 25.0, 25.0, 6.0), 50.0);
     }
 
     #[test]
