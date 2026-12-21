@@ -44,6 +44,15 @@ pub const SPECTRUM_BINS: usize = 1024;
 /// which source is attached, the inner one guards the source itself.
 type SharedSource = Arc<Mutex<Option<Arc<Mutex<AudioSource>>>>>;
 
+/// Builds an [`Equalizer`] at `sample_rate` with `gains_db` applied.
+fn equalizer_at_rate(gains_db: [f32; 10], sample_rate: u32) -> Equalizer {
+    let mut equalizer = Equalizer::new(sample_rate);
+    for (band, &gain) in gains_db.iter().enumerate() {
+        equalizer.set_gain(band, gain);
+    }
+    equalizer
+}
+
 /// DSP state shared between the owner thread and the cpal callback.
 struct DspState {
     equalizer: Equalizer,
@@ -65,11 +74,18 @@ impl DspState {
     /// Replaces the equalizer with `eq` rebuilt at this DSP state's
     /// sample rate (the device rate), preserving its gains.
     fn set_eq(&mut self, eq: &Equalizer) {
-        let mut rebuilt = Equalizer::new(self.equalizer.sample_rate);
-        for (band, &gain) in eq.gains_db.iter().enumerate() {
-            rebuilt.set_gain(band, gain);
+        self.equalizer = equalizer_at_rate(eq.gains_db, self.equalizer.sample_rate);
+    }
+
+    /// Rebuilds the equalizer at `sample_rate`, preserving its gains
+    /// and the current volume. Used when `start` falls back to a
+    /// device config whose rate differs from the requested one, so
+    /// band centre frequencies are computed for the actual rate.
+    fn retune(&mut self, sample_rate: u32) {
+        if sample_rate == 0 {
+            return;
         }
-        self.equalizer = rebuilt;
+        self.equalizer = equalizer_at_rate(self.equalizer.gains_db, sample_rate);
     }
 
     /// Equalizer, then linear volume, in place.
@@ -494,6 +510,9 @@ impl PlayerOutput {
                 if let Ok(mut processor) = processor.lock() {
                     processor.set_device_format(config.sample_rate, config.channels);
                 }
+                if let Ok(mut dsp) = dsp.lock() {
+                    dsp.retune(config.sample_rate);
+                }
                 build_stream(&device, &config, Arc::clone(&processor)).map_err(to_io_error)?
             }
             Err(error) => return Err(to_io_error(error)),
@@ -724,6 +743,29 @@ mod tests {
         assert_eq!(dsp.equalizer.gains_db[0], 6.0);
         assert_eq!(dsp.equalizer.gains_db[9], -3.0);
         assert_eq!(dsp.equalizer.gains_db[5], 0.0);
+    }
+
+    #[test]
+    fn retune_baut_eq_beim_fallback_rate_und_bewahrt_gains_und_volume() {
+        // Regression: when `start` falls back to a device config with a
+        // different sample rate, the DSP/EQ must be retuned to that
+        // rate (not stay at the requested rate), preserving gains
+        // and volume.
+        let mut dsp = DspState::new(44_100);
+        let mut eq = Equalizer::new(44_100);
+        eq.set_gain(0, 6.0);
+        eq.set_gain(9, -3.0);
+        dsp.set_eq(&eq);
+        dsp.set_volume(0.25);
+        assert_eq!(dsp.equalizer.sample_rate, 44_100);
+
+        dsp.retune(48_000);
+
+        assert_eq!(dsp.equalizer.sample_rate, 48_000);
+        assert_eq!(dsp.equalizer.gains_db[0], 6.0);
+        assert_eq!(dsp.equalizer.gains_db[9], -3.0);
+        assert_eq!(dsp.equalizer.gains_db[5], 0.0);
+        assert_eq!(dsp.volume, 0.25);
     }
 
     #[test]
