@@ -1,9 +1,10 @@
 //! Application state and Layout 2.
 //!
-//! Panels: top = transport + seek + volume plus the visualizer
-//! (Task 14), right = EQ + settings panels (Task 13),
-//! bottom = playlist panel (Task 12), central = current track
-//! details. All panels are `resizable(true)` with minimum sizes.
+//! Panels: top = visualizer, full-width seek and the fixed icon
+//! transport row, right = EQ + vertical main volume + stacked
+//! shuffle/repeat + settings, bottom = playlist panel, central =
+//! current track details. All panels are `resizable(true)` with
+//! minimum sizes.
 //!
 //! Playback is driven by `core::player::Player`. When no audio output
 //! device is available (e.g. headless), a no-op engine keeps the GUI
@@ -21,6 +22,7 @@ use core::presets::PresetStore;
 use eframe::egui;
 
 use crate::equalizer_panel;
+use crate::heading;
 use crate::playlist_panel;
 use crate::settings_panel::{self, Settings, SettingsStore};
 use crate::transport;
@@ -280,9 +282,21 @@ impl App {
             .default_size(170.0)
             .min_size(110.0)
             .show(ui, |ui| {
-                transport::show(ui, self, state);
-                // Visualizer: takes the remaining height so the top
-                // panel grows/shrinks with the drag.
+                // Bottom-up: the fixed icon row is placed at the very
+                // bottom, the full-width seek row directly above it
+                // (and directly under the visualizer), the status
+                // message above the seek row. The visualizer then
+                // fills exactly the remaining height, so the panel
+                // always fills exactly without guessing row heights.
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    transport::show_controls(ui, self, state);
+                    ui.add_space(4.0);
+                    transport::show_seek(ui, self, state);
+                    if let Some(message) = &self.last_message {
+                        ui.add_space(4.0);
+                        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), message.as_str());
+                    }
+                });
                 ui.add_space(8.0);
                 let available = ui.available_size();
                 if available.y > 8.0 {
@@ -307,19 +321,18 @@ impl App {
     fn show_right_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
         egui::Panel::right("right")
             .resizable(true)
-            .default_size(320.0)
-            // 10 EQ bands at 26 px plus inter-band spacing need ~278 px;
-            // 220 clipped the last bands at the minimum.
-            .min_size(300.0)
-            .max_size(520.0)
+            // The slider row distributes its width over the ten EQ
+            // bands plus the fixed volume and shuffle/repeat columns;
+            // 400 px keeps every EQ band usable at the minimum.
+            .default_size(460.0)
+            .min_size(400.0)
+            .max_size(560.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        equalizer_panel::show(ui, self);
+                        equalizer_panel::show(ui, self, state);
                         ui.add_space(12.0);
-                        ui.separator();
-                        ui.add_space(8.0);
                         settings_panel::show(ui, self, state);
                     });
             });
@@ -339,27 +352,29 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| match &state.current_track {
-                    Some(track) => {
-                        ui.heading(&track.title);
-                        if let Some(artist) = &track.artist {
-                            ui.label(format!("Künstler: {artist}"));
+                .show(ui, |ui| {
+                    heading::show(ui, "Aktueller Track");
+                    match &state.current_track {
+                        Some(track) => {
+                            ui.label(egui::RichText::new(&track.title).strong().size(16.0));
+                            if let Some(artist) = &track.artist {
+                                ui.label(format!("Künstler: {artist}"));
+                            }
+                            if let Some(album) = &track.album {
+                                ui.label(format!("Album: {album}"));
+                            }
+                            ui.label(format!(
+                                "Position: {} / {}",
+                                transport::format_time(state.position_secs),
+                                state
+                                    .duration_secs
+                                    .map_or_else(|| "--:--".to_string(), transport::format_time)
+                            ));
+                            ui.label(if state.playing { "Läuft" } else { "Pausiert" });
                         }
-                        if let Some(album) = &track.album {
-                            ui.label(format!("Album: {album}"));
+                        None => {
+                            ui.label("Kein Titel läuft. Playlist unten wählen und Play drücken.");
                         }
-                        ui.label(format!(
-                            "Position: {} / {}",
-                            transport::format_time(state.position_secs),
-                            state
-                                .duration_secs
-                                .map_or_else(|| "--:--".to_string(), transport::format_time)
-                        ));
-                        ui.label(if state.playing { "Läuft" } else { "Pausiert" });
-                    }
-                    None => {
-                        ui.heading("MP3 Player");
-                        ui.label("Kein Titel läuft. Playlist unten wählen und Play drücken.");
                     }
                 });
         });

@@ -1,5 +1,8 @@
-//! Transport controls (top panel): play/pause, previous/next, seek
-//! slider, volume, shuffle and repeat — all wired to [`core::player::Player`].
+//! Transport controls: the fixed icon row (play/pause, previous/next)
+//! and the full-width seek slider in the top panel, plus the vertical
+//! main-volume slider and the stacked shuffle/repeat toggles that live
+//! in the right panel next to the EQ sliders — all wired to
+//! [`core::player::Player`].
 //!
 //! The seek and volume sliders are plain [`egui::Slider`]s, so clicking
 //! and dragging both work. Every control is disabled when there is
@@ -84,26 +87,64 @@ fn repeat_label(repeat: Repeat) -> &'static str {
     }
 }
 
-/// Renders the transport row set for `app` using the snapshot `state`
-/// (already fetched once via `Player::state()` for this frame).
-pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
-    let enabled = TransportEnabled::for_state(
+/// Icon for the play/pause button: shows the action the button
+/// performs, i.e. the opposite of the current state.
+pub fn play_pause_icon(playing: bool) -> &'static str {
+    if playing {
+        "⏸"
+    } else {
+        "▶"
+    }
+}
+
+/// Icon for the repeat button. `Repeat::One` gets a superscript `1`
+/// so it is distinguishable from `Repeat::All` by icon alone.
+pub fn repeat_icon(repeat: Repeat) -> &'static str {
+    match repeat {
+        Repeat::One => "🔁¹",
+        Repeat::Off | Repeat::All => "🔁",
+    }
+}
+
+/// Whether the repeat mode is on (anything but `Repeat::Off`).
+pub fn repeat_is_active(repeat: Repeat) -> bool {
+    !matches!(repeat, Repeat::Off)
+}
+
+/// Fixed size of the transport buttons in the icon row below the seek
+/// bar: the row is not scaled to the panel width.
+const TRANSPORT_BUTTON_SIZE: egui::Vec2 = egui::vec2(48.0, 36.0);
+
+fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
+    TransportEnabled::for_state(
         state,
         selected_has_tracks(&app.playlists, app.selected),
         state.duration_secs.is_some_and(|duration| duration > 0.0),
-    );
-    let has_track = state.current_track.is_some();
+    )
+}
 
-    ui.horizontal(|ui| {
+/// Fixed, icon-only transport row (bottom of the top panel):
+/// Zurück, Play/Pause, Weiter — centred, fixed button size.
+pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
+    let enabled = enabled_for(app, state);
+    let has_track = state.current_track.is_some();
+    ui.horizontal_centered(|ui| {
         if ui
-            .add_enabled(enabled.previous, egui::Button::new("Zurück"))
+            .add_enabled(
+                enabled.previous,
+                egui::Button::new("⏮").min_size(TRANSPORT_BUTTON_SIZE),
+            )
+            .on_hover_text("Zurück")
             .clicked()
         {
             app.player.previous();
         }
-        let play_label = if state.playing { "Pause" } else { "Play" };
         if ui
-            .add_enabled(enabled.play_pause, egui::Button::new(play_label))
+            .add_enabled(
+                enabled.play_pause,
+                egui::Button::new(play_pause_icon(state.playing)).min_size(TRANSPORT_BUTTON_SIZE),
+            )
+            .on_hover_text(if state.playing { "Pause" } else { "Play" })
             .clicked()
         {
             if has_track {
@@ -113,25 +154,22 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
             }
         }
         if ui
-            .add_enabled(enabled.next, egui::Button::new("Weiter"))
+            .add_enabled(
+                enabled.next,
+                egui::Button::new("⏭").min_size(TRANSPORT_BUTTON_SIZE),
+            )
+            .on_hover_text("Weiter")
             .clicked()
         {
             app.player.next();
         }
-        match &state.current_track {
-            Some(track) => {
-                ui.label(track.title.as_str());
-                if let Some(artist) = &track.artist {
-                    ui.label(format!("— {artist}"));
-                }
-            }
-            None => {
-                ui.label("Kein Titel");
-            }
-        }
     });
+}
 
-    // Seek: Slider handles both click-to-jump and drag.
+/// Seek row directly under the visualizer: time labels at both ends,
+/// the slider stretches over the remaining (full) width.
+pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
+    let enabled = enabled_for(app, state);
     let duration = state.duration_secs.unwrap_or(0.0);
     ui.horizontal(|ui| {
         ui.label(format_time(state.position_secs));
@@ -151,61 +189,96 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         }
         ui.label(format_time(duration));
     });
+}
 
-    ui.horizontal(|ui| {
-        ui.label("Lautstärke");
-        let mut volume = state.volume;
-        let response = ui.add_enabled(
-            enabled.volume,
-            egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
-        );
-        if response.changed() {
-            app.set_volume(volume);
-            // A plain click jumps the value without dragging: persist
-            // it right away. (During a drag `changed()` fires on every
-            // frame with `dragged()` true, so do not persist there.)
-            if !response.dragged() && app.remember_volume {
+/// Vertical main-volume column (right panel, next to the EQ sliders),
+/// `slider_height` tall. Thicker than the EQ sliders by allocation:
+/// the caller gives this column a wider rect than one EQ band.
+pub fn show_volume_column(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    state: &PlayerState,
+    width: f32,
+    slider_height: f32,
+) {
+    let enabled = enabled_for(app, state);
+    ui.allocate_ui(egui::vec2(width, slider_height + 36.0), |ui| {
+        ui.label("🔊");
+        ui.allocate_ui(egui::vec2(width, slider_height), |ui| {
+            let mut volume = state.volume;
+            let response = ui.add_enabled(
+                enabled.volume,
+                egui::Slider::new(&mut volume, 0.0..=1.0)
+                    .vertical()
+                    .show_value(false),
+            );
+            if response.changed() {
+                app.set_volume(volume);
+                // A plain click jumps the value without dragging:
+                // persist it right away. (During a drag `changed()`
+                // fires on every frame with `dragged()` true, so do
+                // not persist there.)
+                if !response.dragged() && app.remember_volume {
+                    app.persist_settings();
+                }
+            }
+            // On the release frame the value is already final, so
+            // `changed()` is false; persist the dragged-to volume
+            // here, once per gesture instead of on every drag frame.
+            if response.drag_stopped() && app.remember_volume {
                 app.persist_settings();
             }
-        }
-        // On the release frame the value is already final, so
-        // `changed()` is false; persist the dragged-to volume here,
-        // once per gesture instead of on every drag frame.
-        if response.drag_stopped() && app.remember_volume {
-            app.persist_settings();
-        }
-        ui.label(format!(
-            "{} %",
-            (volume.clamp(0.0, 1.0) * 100.0).round() as u32
-        ));
+            ui.label(format!(
+                "{} %",
+                (volume.clamp(0.0, 1.0) * 100.0).round() as u32
+            ));
+        });
+    });
+}
 
+/// Shuffle and repeat stacked vertically in one column next to the
+/// volume slider (right panel). Shuffle is at the top, repeat is
+/// aligned with the bottom of the volume slider.
+pub fn show_mode_toggles(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    state: &PlayerState,
+    width: f32,
+    slider_height: f32,
+) {
+    let enabled = enabled_for(app, state);
+    ui.allocate_ui(egui::vec2(width, slider_height + 36.0), |ui| {
+        ui.add_space(16.0);
         if ui
             .add_enabled(
                 enabled.shuffle,
-                egui::Button::new(if state.shuffle {
-                    "Shuffle: An"
-                } else {
-                    "Shuffle: Aus"
-                }),
+                egui::Button::new("🔀")
+                    .min_size(egui::vec2(width, 36.0))
+                    .selected(state.shuffle),
             )
+            .on_hover_text(if state.shuffle {
+                "Shuffle aus"
+            } else {
+                "Shuffle ein"
+            })
             .clicked()
         {
             app.player.set_shuffle(!state.shuffle);
         }
+        ui.add_space((slider_height - 72.0).max(0.0));
         if ui
             .add_enabled(
                 enabled.repeat,
-                egui::Button::new(repeat_label(state.repeat)),
+                egui::Button::new(repeat_icon(state.repeat))
+                    .min_size(egui::vec2(width, 36.0))
+                    .selected(repeat_is_active(state.repeat)),
             )
+            .on_hover_text(repeat_label(state.repeat))
             .clicked()
         {
             app.player.set_repeat(next_repeat(state.repeat));
         }
     });
-
-    if let Some(message) = &app.last_message {
-        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), message.as_str());
-    }
 }
 
 #[cfg(test)]
@@ -242,6 +315,22 @@ mod tests {
         assert_eq!(next_repeat(Repeat::Off), Repeat::All);
         assert_eq!(next_repeat(Repeat::All), Repeat::One);
         assert_eq!(next_repeat(Repeat::One), Repeat::Off);
+    }
+
+    #[test]
+    fn play_pause_symbol_zeigt_den_gegenteil_des_zustands() {
+        assert_eq!(play_pause_icon(false), "▶");
+        assert_eq!(play_pause_icon(true), "⏸");
+    }
+
+    #[test]
+    fn repeat_symbol_unterscheidet_eins_von_alle_und_aus() {
+        assert_eq!(repeat_icon(Repeat::Off), "🔁");
+        assert_eq!(repeat_icon(Repeat::All), "🔁");
+        assert_eq!(repeat_icon(Repeat::One), "🔁¹");
+        assert!(!repeat_is_active(Repeat::Off));
+        assert!(repeat_is_active(Repeat::All));
+        assert!(repeat_is_active(Repeat::One));
     }
 
     #[test]

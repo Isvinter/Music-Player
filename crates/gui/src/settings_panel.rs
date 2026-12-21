@@ -17,6 +17,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
+use crate::heading;
 
 /// The visualizer bar counts offered in the settings panel.
 pub const VISUALIZER_BAR_CHOICES: [usize; 3] = [16, 32, 64];
@@ -167,7 +168,7 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 /// (already fetched once via `Player::state()` for this frame). Every
 /// change is persisted immediately via [`crate::app::App::persist_settings`].
 pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState) {
-    ui.heading("Einstellungen");
+    heading::show(ui, "Einstellungen");
 
     ui.label("Visualisierung");
     ui.horizontal(|ui| {
