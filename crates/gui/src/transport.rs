@@ -155,11 +155,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         );
         if response.changed() {
             app.set_volume(volume);
-            // Persist the remembered volume once per gesture (click or
-            // drag release), not on every drag frame.
+            // A plain click jumps the value without dragging: persist
+            // it right away. (During a drag `changed()` fires on every
+            // frame with `dragged()` true, so do not persist there.)
             if !response.dragged() && app.remember_volume {
                 app.persist_settings();
             }
+        }
+        // On the release frame the value is already final, so
+        // `changed()` is false; persist the dragged-to volume here,
+        // once per gesture instead of on every drag frame.
+        if response.drag_stopped() && app.remember_volume {
+            app.persist_settings();
         }
         ui.label(format!(
             "{} %",
