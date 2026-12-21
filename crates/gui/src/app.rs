@@ -44,6 +44,29 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+/// Reserved heights of the fixed rows under the visualizer in the
+/// top panel. The visualizer gets whatever height remains, so the
+/// panel content always fills the panel exactly (see the panel-size
+/// drift pitfall in `docs/improvements-next-session.md`).
+const TOP_VISUALIZER_GAP: f32 = 8.0;
+const TOP_MESSAGE_HEIGHT: f32 = 18.0;
+const TOP_GAP: f32 = 4.0;
+const TOP_SEEK_HEIGHT: f32 = 28.0;
+const TOP_CONTROLS_HEIGHT: f32 = 36.0;
+
+/// Height left for the visualizer in a top panel of `available_height`,
+/// after reserving the message, seek and transport rows. Clamped at
+/// zero for panels too small to show any bars.
+fn visualizer_height_for(available_height: f32) -> f32 {
+    let reserve = TOP_VISUALIZER_GAP
+        + TOP_MESSAGE_HEIGHT
+        + TOP_GAP
+        + TOP_SEEK_HEIGHT
+        + TOP_GAP
+        + TOP_CONTROLS_HEIGHT;
+    (available_height - reserve).max(0.0)
+}
+
 /// Engine used when `PlayerOutput::start` fails (no output device).
 /// Accepts every command silently so the UI stays fully interactive.
 struct NullEngine;
@@ -277,29 +300,33 @@ impl App {
     }
 
     fn show_top_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
-        egui::Panel::top("transport")
+        // Panel id `transport-v2`: the previous id's persisted size
+        // drifted to the full window height while `Layout::bottom_up`
+        // anchored at the panel's infinite cursor (see
+        // `visualizer_height_for`); a fresh id discards that state
+        // and falls back to `default_size`.
+        egui::Panel::top("transport-v2")
             .resizable(true)
             .default_size(170.0)
-            .min_size(110.0)
+            .min_size(130.0)
             .show(ui, |ui| {
-                // Bottom-up: the fixed icon row is placed at the very
-                // bottom, the full-width seek row directly above it
-                // (and directly under the visualizer), the status
-                // message above the seek row. The visualizer then
-                // fills exactly the remaining height, so the panel
-                // always fills exactly without guessing row heights.
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    transport::show_controls(ui, self, state);
-                    ui.add_space(4.0);
-                    transport::show_seek(ui, self, state);
-                    if let Some(message) = &self.last_message {
-                        ui.add_space(4.0);
-                        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), message.as_str());
-                    }
-                });
-                ui.add_space(8.0);
+                // Top-down, one `allocate_ui` section per row, each
+                // forced to its reserved height with `set_min_height`
+                // (otherwise `allocate_ui` advances only by the inner
+                // content's height). The visualizer section gets the
+                // remaining height, so the content fills the panel
+                // exactly and egui persists the correct size.
+                // Zero vertical item spacing: the gaps between sections
+                // are the explicit `add_space` calls below. The implicit
+                // spacing between `allocate_ui` sections would add a
+                // constant overflow, which then compounds frame by
+                // frame because the visualizer section grows with the
+                // (growing) available height.
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let available = ui.available_size();
-                if available.y > 8.0 {
+                let visualizer_height = visualizer_height_for(available.y);
+                ui.allocate_ui(egui::vec2(available.x, visualizer_height), |ui| {
+                    ui.set_min_height(visualizer_height);
                     // Do NOT call `set_min_size(available)` inside the
                     // Frame: the Frame already subtracts its margins
                     // from `available`, so forcing the content to the
@@ -314,7 +341,26 @@ impl App {
                         .show(ui, |ui| {
                             visualizer::show(ui, self);
                         });
-                }
+                });
+                ui.add_space(TOP_VISUALIZER_GAP);
+                // Fixed-height message row, reserved even when empty,
+                // so the rows below do not jump when a message appears.
+                ui.allocate_ui(egui::vec2(available.x, TOP_MESSAGE_HEIGHT), |ui| {
+                    ui.set_min_height(TOP_MESSAGE_HEIGHT);
+                    if let Some(message) = &self.last_message {
+                        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), message.as_str());
+                    }
+                });
+                ui.add_space(TOP_GAP);
+                ui.allocate_ui(egui::vec2(available.x, TOP_SEEK_HEIGHT), |ui| {
+                    ui.set_min_height(TOP_SEEK_HEIGHT);
+                    transport::show_seek(ui, self, state);
+                });
+                ui.add_space(TOP_GAP);
+                ui.allocate_ui(egui::vec2(available.x, TOP_CONTROLS_HEIGHT), |ui| {
+                    ui.set_min_height(TOP_CONTROLS_HEIGHT);
+                    transport::show_controls(ui, self, state);
+                });
             });
     }
 
@@ -422,5 +468,23 @@ impl eframe::App for App {
         self.show_right_panel(ui, &state);
         self.show_bottom_panel(ui, &state);
         self.show_central_panel(ui, &state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visualizer_hoehe_reserviert_seek_steuerung_und_meldung() {
+        // 170 px Panel: 8 (Abstand) + 18 (Meldung) + 4 + 28 (Seek)
+        // + 4 + 36 (Steuerung) = 98 px Reserve, Rest für Visualisierung.
+        assert_eq!(visualizer_height_for(170.0), 72.0);
+    }
+
+    #[test]
+    fn visualizer_hoehe_wird_bei_zu_kleinem_panel_auf_null_geklemmt() {
+        assert_eq!(visualizer_height_for(98.0), 0.0);
+        assert_eq!(visualizer_height_for(40.0), 0.0);
     }
 }
