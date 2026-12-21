@@ -8,4 +8,5 @@ pub mod equalizer;
 pub mod metadata;
 pub mod playlist;
 pub mod presets;
+pub mod queue;
 pub mod track;
