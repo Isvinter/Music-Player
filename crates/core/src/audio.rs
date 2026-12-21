@@ -1,0 +1,1048 @@
+//! MP3 decoding and the decoder thread feeding the output ring buffer.
+//!
+//! [`Decoder`] is a single-file, single-threaded Symphonia decoder. It
+//! always delivers stereo-interleaved `f32` samples at the file's native
+//! sample rate: mono input is duplicated to both channels and inputs with
+//! more than two channels contribute their first two. Resampling is left
+//! to the output layer (Task 9), which knows the device rate; decoding at
+//! a guessed target rate would be wrong for files of differing rates.
+//!
+//! [`AudioSource`] owns a decoder thread. The thread decodes into a
+//! [`ringbuf::HeapRb`] producer; the consumer end stays in the
+//! [`AudioSource`] so the output callback can pull samples with
+//! [`AudioSource::read_samples`]. Commands travel over an `mpsc` channel.
+//! `play` and `seek` wait for an acknowledgement, so their `io::Result`
+//! reflects the actual open/seek outcome instead of a fire-and-forget
+//! request. Position is the decoded frame count minus what is still
+//! buffered, i.e. approximately what has actually been consumed.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
+use symphonia::core::units::Time;
+
+/// Capacity of the decoder-to-output ring buffer, in stereo-interleaved
+/// `f32` samples (about 0.37 s at 44.1 kHz).
+const RING_BUFFER_CAPACITY: usize = 32_768;
+
+/// Scratch buffer for one decoded packet, in stereo-interleaved samples
+/// (2048 stereo frames, above the MP3 maximum of 1152 frames per packet).
+const PACKET_BUFFER_SAMPLES: usize = 4_096;
+
+fn to_io_error(error: SymphoniaError) -> io::Error {
+    match error {
+        SymphoniaError::IoError(inner) => inner,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    }
+}
+
+/// Rewrites `input` (interleaved, `channels` per frame) as stereo-interleaved
+/// samples into `out`, returning the number of samples written.
+///
+/// Mono input is duplicated to left and right; inputs with more than two
+/// channels contribute their first two channels. Only whole stereo frames
+/// are written, so an odd-length `out` loses its last element.
+fn interleave_to_stereo(input: &[f32], channels: usize, out: &mut [f32]) -> usize {
+    if channels == 0 || input.is_empty() {
+        return 0;
+    }
+    let usable = out.len() & !1;
+    let input_frames = input.len() / channels;
+    let frames = input_frames.min(usable / 2);
+    for frame in 0..frames {
+        let base = frame * channels;
+        let left = input[base];
+        let right = if channels == 1 { left } else { input[base + 1] };
+        out[frame * 2] = left;
+        out[frame * 2 + 1] = right;
+    }
+    frames * 2
+}
+
+/// Opens `path` with Symphonia's MP3 probe/decoder registries and returns
+/// the format reader, decoder and audio track for it.
+/// A format reader, decoder and track id for one opened file.
+type OpenDecoder = (Box<dyn FormatReader>, Box<dyn AudioDecoder>, u32);
+
+fn open_decoder(path: &Path) -> io::Result<OpenDecoder> {
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = symphonia::core::formats::probe::Hint::new();
+    hint.with_extension("mp3");
+
+    let format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(to_io_error)?;
+
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no audio track"))?;
+    let track_id = track.id;
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no audio codec parameters"))?
+        .clone();
+
+    let decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+        .map_err(to_io_error)?;
+
+    Ok((format, decoder, track_id))
+}
+
+/// A single MP3 file opened for decoding.
+pub struct Decoder {
+    /// Native sample rate of the file in Hz.
+    pub sample_rate: u32,
+    /// Native channel count of the file (1 or 2 for MP3 in practice).
+    pub channels: u16,
+    /// Total duration in seconds, when the container states one.
+    pub duration_secs: Option<f64>,
+    path: PathBuf,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+    /// Decoded frames not yet handed out via [`Decoder::read_samples`],
+    /// stereo-interleaved.
+    pending: Vec<f32>,
+    /// Frames delivered via [`Decoder::read_samples`] since open/seek.
+    position_frames: u64,
+    finished: bool,
+}
+
+impl Decoder {
+    /// Opens `path` for decoding. Returns `Err` for missing files, files
+    /// that are not MP3, and files without a usable audio track.
+    pub fn open(path: &Path) -> io::Result<Decoder> {
+        let (format, decoder, track_id) = open_decoder(path)?;
+
+        let params = decoder.codec_params().clone();
+        let sample_rate = params.sample_rate.unwrap_or(0);
+        let channels = params.channels.as_ref().map_or(0, |c| c.count() as u16);
+        if sample_rate == 0 || channels == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decoder reported no sample rate or channels",
+            ));
+        }
+
+        // Duration is only known if the track carries both a duration and
+        // a time base to convert it with.
+        let duration_secs = format
+            .tracks()
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| {
+                track.time_base.and_then(|time_base| {
+                    track
+                        .duration
+                        .and_then(|duration| time_base.calc_duration(duration))
+                        .map(|time| time.as_secs_f64())
+                })
+            })
+            .filter(|duration| duration.is_finite() && *duration > 0.0);
+
+        Ok(Decoder {
+            path: path.to_path_buf(),
+            sample_rate,
+            channels,
+            duration_secs,
+            format,
+            decoder,
+            track_id,
+            pending: Vec::new(),
+            position_frames: 0,
+            finished: false,
+        })
+    }
+
+    /// Current playback position in seconds (frames delivered so far).
+    pub fn position_secs(&self) -> f64 {
+        if self.sample_rate == 0 {
+            0.0
+        } else {
+            self.position_frames as f64 / self.sample_rate as f64
+        }
+    }
+
+    /// Current playback position in frames (stereo frames delivered so far).
+    pub fn position_frames(&self) -> u64 {
+        self.position_frames
+    }
+
+    /// Seeks to `seconds`, clamped to `0.0` (negative values) and, when the
+    /// duration is known, to the end of the track. Non-finite values are
+    /// rejected.
+    ///
+    /// Uses Symphonia's accurate seek on the format reader when it can
+    /// position the stream, resetting the decoder afterwards, then discards
+    /// decoded frames until the target is reached. If the seek fails, the
+    /// file is reopened and frames are discarded from the start instead.
+    pub fn seek_to(&mut self, seconds: f64) -> io::Result<()> {
+        if !seconds.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek target must be finite",
+            ));
+        }
+        let target = seconds.max(0.0);
+        let target = match self.duration_secs {
+            Some(duration) => target.min(duration),
+            None => target,
+        };
+        let target_frames = (target * self.sample_rate as f64).round() as u64;
+
+        if self.try_seek(target_frames).is_ok() {
+            return Ok(());
+        }
+
+        // Fallback when the format reader cannot seek: reopen from scratch
+        // and discard frames from the beginning. The file is the same, so
+        // sample rate, channels and duration carry over unchanged.
+        let (format, decoder, track_id) = open_decoder(&self.path)?;
+        self.format = format;
+        self.decoder = decoder;
+        self.track_id = track_id;
+        self.pending.clear();
+        self.position_frames = 0;
+        self.finished = false;
+        if !self.discard_frames(target_frames) {
+            self.finished = true;
+        }
+        self.position_frames = target_frames;
+        Ok(())
+    }
+
+    /// Seeks via the format reader and discards the remaining frames up
+    /// to `target_frames`. `Err` only when the format reader itself
+    /// rejects the seek; hitting end of stream while discarding is not
+    /// an error (the decoder is left finished).
+    fn try_seek(&mut self, target_frames: u64) -> io::Result<()> {
+        let target_secs = target_frames as f64 / self.sample_rate as f64;
+        let time = Time::try_from_secs_f64(target_secs).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "seek target out of range")
+        })?;
+        let seeked = self
+            .format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(self.track_id),
+                },
+            )
+            .map_err(to_io_error)?;
+        self.decoder.reset();
+        self.pending.clear();
+
+        // Accurate seeks land at or before the target; discard the rest.
+        let actual_frames = self
+            .format
+            .tracks()
+            .iter()
+            .find(|track| track.id == self.track_id)
+            .and_then(|track| {
+                track.time_base.and_then(|time_base| {
+                    time_base
+                        .calc_time(seeked.actual_ts)
+                        .map(|time| time.as_secs_f64())
+                })
+            })
+            .map_or(target_frames, |secs| {
+                (secs * self.sample_rate as f64).round() as u64
+            });
+        self.finished = false;
+        if target_frames > actual_frames && !self.discard_frames(target_frames - actual_frames) {
+            self.finished = true;
+        }
+        self.position_frames = target_frames;
+        Ok(())
+    }
+
+    /// Discards `count` stereo frames, decoding as needed. Returns `false`
+    /// when the stream ends before the count is discarded.
+    fn discard_frames(&mut self, mut count: u64) -> bool {
+        while count > 0 {
+            let pending_frames = (self.pending.len() / 2) as u64;
+            if pending_frames > 0 {
+                let skip = count.min(pending_frames) as usize;
+                self.pending.drain(..skip * 2);
+                count -= skip as u64;
+                if count == 0 {
+                    return true;
+                }
+                continue;
+            }
+            if !self.fill_pending().unwrap_or(false) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Decodes one packet into `pending` (stereo-interleaved), skipping
+    /// packets for other tracks and undecodable packets. Returns `Ok(false)`
+    /// at end of stream and `Err` on an unrecoverable error.
+    fn fill_pending(&mut self) -> io::Result<bool> {
+        loop {
+            match self.format.next_packet() {
+                Ok(Some(packet)) => {
+                    if packet.track_id != self.track_id {
+                        continue;
+                    }
+                    match self.decode_packet(&packet) {
+                        Ok(()) => return Ok(true),
+                        Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => {
+                            continue
+                        }
+                        Err(SymphoniaError::ResetRequired) => {
+                            self.decoder.reset();
+                            continue;
+                        }
+                        Err(error) => {
+                            self.finished = true;
+                            return Err(to_io_error(error));
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.finished = true;
+                    return Ok(false);
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => {
+                    continue;
+                }
+                Err(error) => {
+                    self.finished = true;
+                    return Err(to_io_error(error));
+                }
+            }
+        }
+    }
+
+    fn decode_packet(&mut self, packet: &Packet) -> Result<(), SymphoniaError> {
+        let buffer = self.decoder.decode(packet)?;
+        let channels = buffer.spec().channels().count();
+        if channels == 0 || buffer.frames() == 0 {
+            return Ok(());
+        }
+        let mut raw = Vec::with_capacity(buffer.samples_interleaved());
+        buffer.copy_to_vec_interleaved(&mut raw);
+        let mut stereo = vec![0.0_f32; buffer.frames() * 2];
+        interleave_to_stereo(&raw, channels, &mut stereo);
+        self.pending.extend_from_slice(&stereo);
+        Ok(())
+    }
+
+    /// Fills `out` with stereo-interleaved `f32` samples at the native
+    /// sample rate and returns the number of samples written. Returns
+    /// `Ok(0)` at end of stream. An odd-length `out` receives only whole
+    /// stereo frames.
+    pub fn read_samples(&mut self, out: &mut [f32]) -> io::Result<usize> {
+        let usable = out.len() & !1;
+        if usable == 0 {
+            return Ok(0);
+        }
+        let mut written = 0;
+        while written < usable {
+            if self.pending.is_empty() {
+                if self.finished || !self.fill_pending()? {
+                    break;
+                }
+                if self.pending.is_empty() {
+                    // Decoded packet produced no samples; keep going
+                    // until data arrives or the stream ends.
+                    if self.finished {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let take = (usable - written).min(self.pending.len());
+            out[written..written + take].copy_from_slice(&self.pending[..take]);
+            self.pending.drain(..take);
+            written += take;
+            self.position_frames += (take / 2) as u64;
+        }
+        Ok(written)
+    }
+}
+
+/// State shared between [`AudioSource`] and the decoder thread.
+struct SharedState {
+    /// Bumped by `play`/`stop`/`seek` before the command is sent. The
+    /// decoder thread only pushes while the generation matches the one
+    /// it last observed, so stale samples cannot leak into a new track
+    /// or after a seek.
+    generation: u64,
+    playing: bool,
+    /// Frames decoded and pushed into the ring buffer since open/seek.
+    decoded_frames: u64,
+    sample_rate: u32,
+    channels: u16,
+    duration_secs: Option<f64>,
+}
+
+enum Command {
+    Play {
+        path: PathBuf,
+        reply: Sender<io::Result<()>>,
+    },
+    Seek {
+        seconds: f64,
+        reply: Sender<io::Result<()>>,
+    },
+    Pause {
+        reply: Sender<()>,
+    },
+    Resume {
+        reply: Sender<()>,
+    },
+    Stop {
+        reply: Sender<()>,
+    },
+}
+
+fn reset_track_state(state: &mut SharedState) {
+    state.playing = false;
+    state.decoded_frames = 0;
+    state.sample_rate = 0;
+    state.channels = 0;
+    state.duration_secs = None;
+}
+
+/// Decoder thread: decodes into the ring buffer, handling commands
+/// between packets. Exits when the command channel closes.
+fn run_decoder_thread(
+    rx: Receiver<Command>,
+    mut producer: HeapProd<f32>,
+    shared: Arc<Mutex<SharedState>>,
+) {
+    let mut decoder: Option<Decoder> = None;
+    let mut paused = false;
+    let mut generation: u64 = 0;
+    let mut scratch = vec![0.0_f32; PACKET_BUFFER_SAMPLES];
+    let mut pending_command: Option<Command> = None;
+
+    loop {
+        // Commands take priority over decoding.
+        if let Some(command) = pending_command.take().or_else(|| rx.try_recv().ok()) {
+            match command {
+                Command::Play { path, reply } => {
+                    generation = shared.lock().unwrap().generation;
+                    match Decoder::open(&path) {
+                        Ok(opened) => {
+                            let mut state = shared.lock().unwrap();
+                            state.sample_rate = opened.sample_rate;
+                            state.channels = opened.channels;
+                            state.duration_secs = opened.duration_secs;
+                            state.decoded_frames = 0;
+                            state.playing = true;
+                            decoder = Some(opened);
+                            paused = false;
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(error) => {
+                            decoder = None;
+                            paused = false;
+                            let mut state = shared.lock().unwrap();
+                            reset_track_state(&mut state);
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                }
+                Command::Seek { seconds, reply } => match decoder.as_mut() {
+                    Some(decoder) => match decoder.seek_to(seconds) {
+                        Ok(()) => {
+                            generation = shared.lock().unwrap().generation;
+                            let mut state = shared.lock().unwrap();
+                            state.decoded_frames = decoder.position_frames();
+                            state.playing = !paused;
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                        }
+                    },
+                    None => {
+                        let _ = reply.send(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "no track loaded",
+                        )));
+                    }
+                },
+                Command::Pause { reply } => {
+                    paused = true;
+                    shared.lock().unwrap().playing = false;
+                    let _ = reply.send(());
+                }
+                Command::Resume { reply } => {
+                    if decoder.is_some() {
+                        paused = false;
+                        shared.lock().unwrap().playing = true;
+                    }
+                    let _ = reply.send(());
+                }
+                Command::Stop { reply } => {
+                    decoder = None;
+                    paused = false;
+                    let mut state = shared.lock().unwrap();
+                    reset_track_state(&mut state);
+                    let _ = reply.send(());
+                }
+            }
+            continue;
+        }
+
+        if decoder.is_none() || paused {
+            match rx.recv() {
+                Ok(command) => pending_command = Some(command),
+                Err(_) => return,
+            }
+            continue;
+        }
+
+        let read = {
+            let Some(decoder) = decoder.as_mut() else {
+                continue;
+            };
+            decoder.read_samples(&mut scratch)
+        };
+        match read {
+            Ok(0) => {
+                // End of stream: stop decoding, keep buffered samples
+                // available to the consumer.
+                shared.lock().unwrap().playing = false;
+                decoder = None;
+            }
+            Ok(written) => {
+                // Push only while the generation is unchanged, under the
+                // shared lock so a concurrent play/seek cannot clear the
+                // buffer between the check and the push.
+                let mut remaining = &scratch[..written];
+                while !remaining.is_empty() {
+                    let mut state = shared.lock().unwrap();
+                    if state.generation != generation {
+                        break;
+                    }
+                    let pushed = producer.push_slice(remaining);
+                    if pushed > 0 {
+                        state.decoded_frames += (pushed / 2) as u64;
+                    }
+                    drop(state);
+                    remaining = &remaining[pushed..];
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    // Buffer full: wait briefly and re-check commands.
+                    if let Ok(command) = rx.recv_timeout(Duration::from_millis(5)) {
+                        pending_command = Some(command);
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                // Unrecoverable decode error: end this track quietly
+                // rather than spinning on a broken stream.
+                shared.lock().unwrap().playing = false;
+                decoder = None;
+            }
+        }
+    }
+}
+
+/// Thread interface to MP3 playback: a decoder thread plus the consumer
+/// end of its ring buffer. See the module documentation for position
+/// semantics and the channel-convention for `play`/`seek`.
+pub struct AudioSource {
+    sender: Option<Sender<Command>>,
+    handle: Option<JoinHandle<()>>,
+    consumer: Mutex<HeapCons<f32>>,
+    shared: Arc<Mutex<SharedState>>,
+    /// Guards against decoding while paused (the decoder thread also
+    /// stops pushing, but buffered samples must not leak out either).
+    paused: AtomicBool,
+}
+
+impl AudioSource {
+    /// Creates a stopped source with no track loaded. The decoder thread
+    /// starts immediately and idles until `play` is called.
+    pub fn new() -> AudioSource {
+        let rb = HeapRb::<f32>::new(RING_BUFFER_CAPACITY);
+        let (producer, consumer) = rb.split();
+        let shared = Arc::new(Mutex::new(SharedState {
+            generation: 0,
+            playing: false,
+            decoded_frames: 0,
+            sample_rate: 0,
+            channels: 0,
+            duration_secs: None,
+        }));
+        let (sender, rx) = mpsc::channel();
+        let thread_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_decoder_thread(rx, producer, thread_shared);
+        });
+        AudioSource {
+            sender: Some(sender),
+            handle: Some(handle),
+            consumer: Mutex::new(consumer),
+            shared,
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    /// Opens `path` and starts decoding it, replacing any current track.
+    /// Waits until the decoder thread has opened the file, so `Err`
+    /// means the file could not be opened or decoded.
+    pub fn play(&mut self, path: &Path) -> io::Result<()> {
+        self.bump_generation_and_clear();
+        self.paused.store(false, Ordering::SeqCst);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?
+            .send(Command::Play {
+                path: path.to_path_buf(),
+                reply: reply_tx,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?
+    }
+
+    /// Pauses decoding and stops [`AudioSource::read_samples`] from
+    /// draining the buffer. Waits until the decoder thread has paused.
+    /// No-op without a loaded track.
+    pub fn pause(&mut self) {
+        self.paused.store(true, Ordering::SeqCst);
+        self.send_ack(|reply| Command::Pause { reply });
+    }
+
+    /// Resumes a paused track. Waits until the decoder thread has
+    /// resumed. No-op without a loaded track.
+    pub fn resume(&mut self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.send_ack(|reply| Command::Resume { reply });
+    }
+
+    /// Seeks the current track to `seconds`. Waits for the decoder
+    /// thread to apply the seek; `Err` when no track is loaded or the
+    /// seek fails.
+    pub fn seek(&mut self, seconds: f64) -> io::Result<()> {
+        self.bump_generation_and_clear();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?
+            .send(Command::Seek {
+                seconds,
+                reply: reply_tx,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?
+    }
+
+    /// Stops decoding and drops the current track. Waits until the
+    /// decoder thread has stopped.
+    pub fn stop(&mut self) {
+        self.bump_generation_and_clear();
+        self.paused.store(false, Ordering::SeqCst);
+        self.send_ack(|reply| Command::Stop { reply });
+    }
+
+    /// Sends a command that carries an acknowledgement channel and waits
+    /// for it. A missing reply (decoder thread gone) is ignored: the
+    /// source is already in the requested state as far as the caller can
+    /// observe, and the thread will exit on drop.
+    fn send_ack<F: FnOnce(Sender<()>) -> Command>(&self, build: F) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if let Some(sender) = &self.sender {
+            if sender.send(build(reply_tx)).is_ok() {
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+
+    /// Approximate playback position in seconds: decoded frames minus
+    /// frames still sitting in the ring buffer, over the sample rate.
+    /// `0.0` when no track is loaded.
+    pub fn position(&self) -> f64 {
+        let state = self.shared.lock().unwrap();
+        if state.sample_rate == 0 {
+            return 0.0;
+        }
+        let occupied = self.consumer.lock().unwrap().occupied_len() as u64;
+        let frames = state.decoded_frames.saturating_sub(occupied / 2);
+        frames as f64 / state.sample_rate as f64
+    }
+
+    /// Native sample rate of the current track, or `0` when none is loaded.
+    pub fn sample_rate(&self) -> u32 {
+        self.shared.lock().unwrap().sample_rate
+    }
+
+    /// Native channel count of the current track, or `0` when none is loaded.
+    pub fn channels(&self) -> u16 {
+        self.shared.lock().unwrap().channels
+    }
+
+    /// Duration of the current track in seconds, when known.
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.shared.lock().unwrap().duration_secs
+    }
+
+    /// Whether the decoder thread is currently decoding (not paused,
+    /// stopped, or at end of stream).
+    pub fn is_playing(&self) -> bool {
+        self.shared.lock().unwrap().playing
+    }
+
+    /// Pulls up to `out.len()` stereo-interleaved samples from the ring
+    /// buffer and returns the count (fewer than requested on underrun).
+    /// Returns `0` while paused or when no track is loaded. Only whole
+    /// stereo frames are returned.
+    pub fn read_samples(&mut self, out: &mut [f32]) -> usize {
+        if self.paused.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let usable = out.len() & !1;
+        if usable == 0 {
+            return 0;
+        }
+        self.consumer.lock().unwrap().pop_slice(&mut out[..usable])
+    }
+
+    /// Bumps the generation and empties the ring buffer, under the shared
+    /// lock so the decoder thread cannot push stale samples into the
+    /// cleared buffer.
+    fn bump_generation_and_clear(&mut self) {
+        let mut state = self.shared.lock().unwrap();
+        state.generation += 1;
+        self.consumer.lock().unwrap().clear();
+    }
+}
+
+impl Default for AudioSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AudioSource {
+    fn drop(&mut self) {
+        // Close the command channel and wait for the thread to exit.
+        drop(self.sender.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFile {
+        path: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn unique_dir() -> PathBuf {
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "mp3_player_audio_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir should be creatable");
+        dir
+    }
+
+    fn write_temp_file(file_name: &str, contents: &[u8]) -> TempFile {
+        let dir = unique_dir();
+        let path = dir.join(file_name);
+        std::fs::write(&path, contents).expect("temp file should be writable");
+        TempFile { path, dir }
+    }
+
+    /// Generates a real 1.2 s stereo MP3 with ffmpeg, or `None` when ffmpeg
+    /// is not available (fixture-backed tests then skip; Task 15 adds a
+    /// committed fixture).
+    fn tone_fixture() -> Option<TempFile> {
+        let dir = unique_dir();
+        let path = dir.join("tone.mp3");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.2",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "128k",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        if !status.success() || !path.exists() {
+            let _ = std::fs::remove_dir(&dir);
+            return None;
+        }
+        Some(TempFile { path, dir })
+    }
+
+    /// Reads until at least one sample arrives or the deadline passes.
+    fn read_some(source: &mut AudioSource, out: &mut [f32]) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let read = source.read_samples(out);
+            if read > 0 || Instant::now() >= deadline {
+                return read;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn open_nonexistierender_pfad_gibt_err() {
+        let path = std::env::temp_dir()
+            .join("mp3_player_audio_test_missing")
+            .join("Gone.mp3");
+        assert!(!path.exists());
+
+        let result = Decoder::open(&path);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn open_nicht_mp3_datei_gibt_err_ohne_panic() {
+        let file = write_temp_file("junk.mp3", b"this is not mp3 data at all");
+
+        let result = Decoder::open(&file.path);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn stereo_umwandlung_mono_dupliziert() {
+        let mut out = [0.0_f32; 6];
+
+        let written = interleave_to_stereo(&[0.1, 0.2, 0.3], 1, &mut out);
+
+        assert_eq!(written, 6);
+        assert_eq!(out, [0.1, 0.1, 0.2, 0.2, 0.3, 0.3]);
+    }
+
+    #[test]
+    fn stereo_umwandlung_stereo_uebernimmt_und_beendet_bei_ungerader_laenge() {
+        let mut out = [0.0_f32; 5];
+
+        let written = interleave_to_stereo(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], 2, &mut out);
+
+        // Only whole stereo frames fit into an odd-length output buffer.
+        assert_eq!(written, 4);
+        assert_eq!(&out[..4], &[0.1, 0.2, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn stereo_umwandlung_mehr_als_zwei_kanäle_nimmt_die_ersten_zwei() {
+        let mut out = [0.0_f32; 4];
+
+        let written = interleave_to_stereo(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], 3, &mut out);
+
+        assert_eq!(written, 4);
+        assert_eq!(out, [0.1, 0.2, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn seek_to_ist_idempotent() {
+        let Some(file) = tone_fixture() else {
+            return;
+        };
+
+        let mut first = Decoder::open(&file.path).expect("fixture should decode");
+        assert_eq!(first.sample_rate, 44_100);
+        assert_eq!(first.channels, 2);
+        let duration = first.duration_secs.expect("duration should be known");
+        assert!(
+            (1.0..=1.4).contains(&duration),
+            "unexpected duration {duration}"
+        );
+
+        first.seek_to(0.5).expect("first seek should succeed");
+        let mut first_samples = vec![0.0_f32; 1024];
+        let first_read = first
+            .read_samples(&mut first_samples)
+            .expect("first read should succeed");
+        assert!(first_read > 0 && first_read.is_multiple_of(2));
+
+        let mut second = Decoder::open(&file.path).expect("fixture should decode");
+        second.seek_to(0.5).expect("second seek should succeed");
+        let mut second_samples = vec![0.0_f32; 1024];
+        let second_read = second
+            .read_samples(&mut second_samples)
+            .expect("second read should succeed");
+
+        assert_eq!(first_read, second_read);
+        assert_eq!(&first_samples[..first_read], &second_samples[..second_read]);
+    }
+
+    #[test]
+    fn seek_to_nan_gibt_err_und_negative_position_wird_auf_null_geklammert() {
+        let Some(file) = tone_fixture() else {
+            return;
+        };
+
+        let mut decoder = Decoder::open(&file.path).expect("fixture should decode");
+
+        assert!(decoder.seek_to(f64::NAN).is_err());
+        assert!(decoder.seek_to(-1.0).is_ok());
+        let mut out = vec![0.0_f32; 512];
+        assert!(decoder.read_samples(&mut out).expect("read should succeed") > 0);
+    }
+
+    #[test]
+    fn read_samples_am_ende_gibt_null() {
+        let Some(file) = tone_fixture() else {
+            return;
+        };
+
+        let mut decoder = Decoder::open(&file.path).expect("fixture should decode");
+        decoder.seek_to(1.19).expect("seek near end should succeed");
+
+        let mut out = vec![0.0_f32; 1024];
+        let mut total = 0;
+        // Drain until EOF; the last read must report 0, not an error.
+        for _ in 0..200 {
+            let read = decoder.read_samples(&mut out).expect("read should succeed");
+            if read == 0 {
+                break;
+            }
+            total += read;
+        }
+        assert!(total > 0, "expected some samples before EOF");
+        assert_eq!(decoder.read_samples(&mut out).expect("read at EOF"), 0);
+    }
+
+    #[test]
+    fn audio_source_ohne_titel_hat_position_null_und_liest_stille() {
+        let mut source = AudioSource::new();
+
+        assert_eq!(source.position(), 0.0);
+        assert_eq!(source.sample_rate(), 0);
+        assert_eq!(source.channels(), 0);
+        assert_eq!(source.duration_secs(), None);
+        assert!(!source.is_playing());
+
+        let mut out = [0.0_f32; 256];
+        assert_eq!(source.read_samples(&mut out), 0);
+
+        // Pause/resume/stop before any track are harmless.
+        source.pause();
+        source.resume();
+        source.stop();
+        assert_eq!(source.position(), 0.0);
+    }
+
+    #[test]
+    fn audio_source_play_nonexistierender_pfad_gibt_err() {
+        let mut source = AudioSource::new();
+        let path = std::env::temp_dir()
+            .join("mp3_player_audio_test_missing")
+            .join("Gone.mp3");
+
+        let result = source.play(&path);
+
+        assert!(result.is_err());
+        assert!(!source.is_playing());
+        assert_eq!(source.position(), 0.0);
+    }
+
+    #[test]
+    fn audio_source_seek_ohne_titel_gibt_err() {
+        let mut source = AudioSource::new();
+
+        assert!(source.seek(1.0).is_err());
+    }
+
+    #[test]
+    fn audio_source_spielt_pausiert_fortsetzt_seekt_und_stoppt() {
+        let Some(file) = tone_fixture() else {
+            return;
+        };
+
+        let mut source = AudioSource::new();
+        source.play(&file.path).expect("play should succeed");
+        assert!(source.is_playing());
+        assert_eq!(source.sample_rate(), 44_100);
+        assert_eq!(source.channels(), 2);
+        assert!(source.duration_secs().is_some());
+
+        let mut out = vec![0.0_f32; 2048];
+        assert!(read_some(&mut source, &mut out) > 0);
+
+        source.pause();
+        assert!(!source.is_playing());
+        assert_eq!(source.read_samples(&mut out), 0);
+
+        source.resume();
+        assert!(source.is_playing());
+        assert!(read_some(&mut source, &mut out) > 0);
+
+        source.seek(0.5).expect("seek should succeed");
+        assert!(read_some(&mut source, &mut out) > 0);
+
+        source.stop();
+        assert!(!source.is_playing());
+        assert_eq!(source.read_samples(&mut out), 0);
+    }
+}
