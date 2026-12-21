@@ -3,3 +3,5 @@
 //! GUI-independent functionality: track metadata, playlists and
 //! persistence, equalizer, playback queue semantics, and the audio
 //! pipeline (decoding, DSP, output).
+
+pub mod track;
