@@ -1,0 +1,5 @@
+//! Core library for the MP3 player.
+//!
+//! GUI-independent functionality: track metadata, playlists and
+//! persistence, equalizer, playback queue semantics, and the audio
+//! pipeline (decoding, DSP, output).

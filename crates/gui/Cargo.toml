@@ -1,0 +1,9 @@
+[package]
+name = "gui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.38"
+rfd = "0.18"
+core = { path = "../core" }
