@@ -12,7 +12,7 @@ use core::equalizer::Equalizer;
 use core::presets::{builtin_presets, EqPreset, PresetStore};
 use eframe::egui;
 
-use crate::app::App;
+use crate::app::{App, STATUS_COLOR};
 use crate::{heading, transport};
 
 /// Height of the vertical slider area.
@@ -20,7 +20,7 @@ const SLIDER_HEIGHT: f32 = 150.0;
 /// Fixed width of the vertical main-volume column.
 const VOLUME_WIDTH: f32 = 44.0;
 /// Fixed width of the stacked shuffle/repeat column.
-const TOGGLE_WIDTH: f32 = 44.0;
+const TOGGLE_WIDTH: f32 = 66.0;
 /// Horizontal gap between slider columns.
 const SLIDER_GAP: f32 = 4.0;
 
@@ -239,7 +239,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState)
     show_preset_management(ui, app);
 
     if let Some(status) = &app.eq_status {
-        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), status.as_str());
+        ui.colored_label(STATUS_COLOR, status.as_str());
     }
 }
 
@@ -454,6 +454,11 @@ mod tests {
             "Hauptlautstärke dicker als EQ-Regler"
         );
         assert!(layout.toggle_width >= 40.0);
+    }
+
+    #[test]
+    fn toggle_spalte_ist_um_50_prozent_breiter() {
+        assert_eq!(slider_layout(400.0).toggle_width, 66.0);
     }
 
     #[test]

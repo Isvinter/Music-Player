@@ -25,7 +25,7 @@ use core::player::PlayerState;
 use core::playlist::Playlist;
 use eframe::egui;
 
-use crate::app::App;
+use crate::app::{App, STATUS_COLOR};
 use crate::{heading, transport};
 
 /// Row height (sans inter-row spacing) used by `show_rows`; every row
@@ -450,7 +450,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     show_toolbar(ui, app);
 
     if let Some(status) = &app.playlist_status {
-        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), status.as_str());
+        ui.colored_label(STATUS_COLOR, status.as_str());
     }
     if hovered {
         ui.label("Dateien loslassen, um sie zur ausgewählten Playlist hinzuzufügen.");

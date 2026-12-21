@@ -113,7 +113,15 @@ pub fn repeat_is_active(repeat: Repeat) -> bool {
 
 /// Fixed size of the transport buttons in the icon row below the seek
 /// bar: the row is not scaled to the panel width.
-const TRANSPORT_BUTTON_SIZE: egui::Vec2 = egui::vec2(48.0, 36.0);
+const TRANSPORT_BUTTON_SIZE: egui::Vec2 = egui::vec2(72.0, 36.0);
+
+/// Width of the seek slider inside a row of `available_width`: the
+/// row keeps a time label at each end (48 px each) plus spacing, and
+/// the slider takes everything in between, so it spans the full
+/// panel width instead of staying at egui's 100 px default.
+pub fn seek_slider_width(available_width: f32) -> f32 {
+    (available_width - 2.0 * 48.0 - 2.0 * 6.0).max(50.0)
+}
 
 fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
     TransportEnabled::for_state(
@@ -171,8 +179,13 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
 pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let enabled = enabled_for(app, state);
     let duration = state.duration_secs.unwrap_or(0.0);
+    // egui sizes a slider at `spacing.slider_width` (100 px default)
+    // and does not stretch it in a horizontal layout, so set the
+    // width for this row explicitly.
+    let slider_width = seek_slider_width(ui.available_width());
     ui.horizontal(|ui| {
         ui.label(format_time(state.position_secs));
+        ui.spacing_mut().slider_width = slider_width;
         let mut seek = state.position_secs;
         let response = ui.add_enabled(
             enabled.seek,
@@ -331,6 +344,18 @@ mod tests {
         assert!(!repeat_is_active(Repeat::Off));
         assert!(repeat_is_active(Repeat::All));
         assert!(repeat_is_active(Repeat::One));
+    }
+
+    #[test]
+    fn transport_buttons_sind_um_50_prozent_breiter() {
+        assert_eq!(TRANSPORT_BUTTON_SIZE, egui::vec2(72.0, 36.0));
+    }
+
+    #[test]
+    fn seek_slider_dehnt_sich_auf_die_verfuegbare_breite() {
+        // Zwei Zeitangaben (je 48 px) plus zwei Abstände (je 6 px).
+        assert_eq!(seek_slider_width(1134.0), 1026.0);
+        assert_eq!(seek_slider_width(120.0), 50.0);
     }
 
     #[test]

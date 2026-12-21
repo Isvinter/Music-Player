@@ -44,6 +44,10 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+/// Neutral grey for status and message lines — no accent colour, so
+/// they fit the dark UI.
+pub const STATUS_COLOR: egui::Color32 = egui::Color32::from_rgb(175, 175, 185);
+
 /// Reserved heights of the fixed rows under the visualizer in the
 /// top panel. The visualizer gets whatever height remains, so the
 /// panel content always fills the panel exactly (see the panel-size
@@ -348,7 +352,7 @@ impl App {
                 ui.allocate_ui(egui::vec2(available.x, TOP_MESSAGE_HEIGHT), |ui| {
                     ui.set_min_height(TOP_MESSAGE_HEIGHT);
                     if let Some(message) = &self.last_message {
-                        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), message.as_str());
+                        ui.colored_label(STATUS_COLOR, message.as_str());
                     }
                 });
                 ui.add_space(TOP_GAP);
@@ -378,7 +382,9 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         equalizer_panel::show(ui, self, state);
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
                         settings_panel::show(ui, self, state);
                     });
             });
@@ -480,6 +486,12 @@ mod tests {
         // 170 px Panel: 8 (Abstand) + 18 (Meldung) + 4 + 28 (Seek)
         // + 4 + 36 (Steuerung) = 98 px Reserve, Rest für Visualisierung.
         assert_eq!(visualizer_height_for(170.0), 72.0);
+    }
+
+    #[test]
+    fn status_farbe_ist_neutral_grau_ohne_orange() {
+        assert_eq!(STATUS_COLOR, egui::Color32::from_rgb(175, 175, 185));
+        assert_ne!(STATUS_COLOR, egui::Color32::from_rgb(255, 180, 120));
     }
 
     #[test]

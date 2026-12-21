@@ -16,7 +16,7 @@ use core::presets::PresetStore;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::app::App;
+use crate::app::{App, STATUS_COLOR};
 use crate::heading;
 
 /// The visualizer bar counts offered in the settings panel.
@@ -226,7 +226,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState)
     });
 
     if let Some(status) = &app.settings_status {
-        ui.colored_label(egui::Color32::from_rgb(255, 180, 120), status.as_str());
+        ui.colored_label(STATUS_COLOR, status.as_str());
     }
 }
 
