@@ -17,35 +17,41 @@ use crate::{heading, transport};
 
 /// Height of the vertical slider area.
 const SLIDER_HEIGHT: f32 = 150.0;
-/// Fixed width of the vertical main-volume column.
-const VOLUME_WIDTH: f32 = 44.0;
-/// Fixed width of the stacked shuffle/repeat column.
-const TOGGLE_WIDTH: f32 = 66.0;
+/// Fixed width of the vertical main-volume column: wide enough for
+/// the full "Volume" label above the slider.
+const VOLUME_WIDTH: f32 = 72.0;
 /// Horizontal gap between slider columns.
 const SLIDER_GAP: f32 = 4.0;
+/// Horizontal gap between the last EQ band and the volume column,
+/// wider than [`SLIDER_GAP`] so the main volume stands apart from
+/// the EQ bands.
+const VOLUME_GAP: f32 = 16.0;
 
 /// Column widths of the slider row: the ten EQ bands share the width
-/// left over after the fixed volume and toggle columns, so the row
-/// fills the panel width exactly — no free space between the leftmost
-/// EQ band and the rightmost toggle.
+/// left over after the fixed volume column, so the row fills the
+/// panel width exactly — from the leftmost EQ band to the volume
+/// slider at the right edge (shuffle/repeat live in the top panel).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SliderLayout {
     pub band_width: f32,
     pub volume_width: f32,
-    pub toggle_width: f32,
     pub gap: f32,
+    pub volume_gap: f32,
 }
 
 /// Computes the slider-row layout for `available_width`. The volume
-/// column is wider than one EQ band (thicker main-volume slider).
+/// column is wider than one EQ band (thicker main-volume slider) and
+/// separated from the EQ bands by `volume_gap`.
 pub fn slider_layout(available_width: f32) -> SliderLayout {
     let bands = Equalizer::FREQUENCIES.len() as f32;
-    let reserved = VOLUME_WIDTH + TOGGLE_WIDTH + SLIDER_GAP * 11.0;
+    // Only the 9 gaps between the EQ bands use the regular gap; the
+    // volume column gets its own wider gap.
+    let reserved = VOLUME_WIDTH + VOLUME_GAP + SLIDER_GAP * 9.0;
     SliderLayout {
         band_width: ((available_width - reserved) / bands).max(12.0),
         volume_width: VOLUME_WIDTH,
-        toggle_width: TOGGLE_WIDTH,
         gap: SLIDER_GAP,
+        volume_gap: VOLUME_GAP,
     }
 }
 
@@ -301,41 +307,71 @@ fn show_preset_selector(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// One EQ band column: header row (same height as the Volume label
+/// row), the vertical slider, then the gain and frequency labels.
+/// Returns the slider's response.
+fn show_eq_band(ui: &mut egui::Ui, app: &mut App, band: usize, band_width: f32) -> egui::Response {
+    let freq = Equalizer::FREQUENCIES[band];
+    ui.vertical(|ui| {
+        // Empty header row, same height as the Volume label row, so
+        // this slider starts at the same top as the volume slider.
+        ui.allocate_ui(
+            egui::vec2(band_width, transport::VOLUME_HEADER_HEIGHT),
+            |ui| {
+                ui.set_min_height(transport::VOLUME_HEADER_HEIGHT);
+            },
+        );
+        let mut gain = app.eq.gains_db[band];
+        let response = ui
+            .allocate_ui(egui::vec2(band_width, SLIDER_HEIGHT), |ui| {
+                // Reserve the band width: `allocate_ui` only reserves
+                // the space actually used, and a vertical slider is
+                // only as wide as its handle, so without this the
+                // bands shrink and the row bunches up on the left.
+                ui.set_min_width(band_width);
+                // A vertical slider takes its length from
+                // `spacing.slider_width` (100 px by default), so set
+                // it to the slider height or the slider stays
+                // shorter than its allocated row.
+                ui.spacing_mut().slider_width = SLIDER_HEIGHT;
+                ui.add(
+                    egui::Slider::new(&mut gain, -12.0..=12.0)
+                        .vertical()
+                        .show_value(false)
+                        .text("dB"),
+                )
+            })
+            .inner;
+        if response.changed() {
+            app.eq.set_gain(band, gain);
+            app.set_eq();
+            // A manual tweak no longer matches the selected preset.
+            app.selected_preset = None;
+        }
+        ui.label(format!("{gain:+.0}"));
+        ui.label(format_freq(freq));
+        response
+    })
+    .inner
+}
+
 fn show_sliders(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState) {
-    // Distribute the panel width over the ten EQ bands, the vertical
-    // main-volume column and the stacked shuffle/repeat column, so
-    // no large free area remains on either side of the row.
+    // Distribute the panel width over the ten EQ bands and the
+    // vertical main-volume column, so no large free area remains on
+    // either side of the row.
     let layout = slider_layout(ui.available_width());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(layout.gap, 4.0);
         for band in 0..Equalizer::FREQUENCIES.len() {
-            let freq = Equalizer::FREQUENCIES[band];
-            ui.vertical(|ui| {
-                let mut gain = app.eq.gains_db[band];
-                let response = ui
-                    .allocate_ui(egui::vec2(layout.band_width, SLIDER_HEIGHT), |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut gain, -12.0..=12.0)
-                                .vertical()
-                                .show_value(false)
-                                .text("dB"),
-                        )
-                    })
-                    .inner;
-                if response.changed() {
-                    app.eq.set_gain(band, gain);
-                    app.set_eq();
-                    // A manual tweak no longer matches the selected preset.
-                    app.selected_preset = None;
-                }
-                ui.label(format!("{gain:+.0}"));
-                ui.label(format_freq(freq));
-            });
+            show_eq_band(ui, app, band, layout.band_width);
         }
-        // Main volume directly right of the EQ, then shuffle/repeat
-        // stacked next to it.
+        // Main volume right of the EQ, set apart by the wider volume
+        // gap. The cursor already sits `gap` past the last EQ band,
+        // so only the extra difference has to be added here — changing
+        // `item_spacing` before the volume column does not move it,
+        // the previous advance already used the old spacing.
+        ui.add_space(layout.volume_gap - layout.gap);
         transport::show_volume_column(ui, app, state, layout.volume_width, SLIDER_HEIGHT);
-        transport::show_mode_toggles(ui, app, state, layout.toggle_width, SLIDER_HEIGHT);
     });
 }
 
@@ -443,22 +479,34 @@ mod tests {
     #[test]
     fn slider_layout_fuellt_die_breite_und_macht_lautstaerke_dicker() {
         let layout = slider_layout(400.0);
-        // 10 EQ bands + volume column + toggle column = 11 gaps.
+        // Only EQ bands and the volume column: 9 gaps between the
+        // bands plus the widened volume gap.
         let total = layout.band_width * Equalizer::FREQUENCIES.len() as f32
             + layout.volume_width
-            + layout.toggle_width
-            + layout.gap * 11.0;
+            + layout.volume_gap
+            + layout.gap * 9.0;
         assert!((total - 400.0).abs() < 0.01, "keine Freifläche: {total}");
         assert!(
             layout.volume_width > layout.band_width,
             "Hauptlautstärke dicker als EQ-Regler"
         );
-        assert!(layout.toggle_width >= 40.0);
     }
 
     #[test]
-    fn toggle_spalte_ist_um_50_prozent_breiter() {
-        assert_eq!(slider_layout(400.0).toggle_width, 66.0);
+    fn slider_layout_verteilt_die_toggle_breite_auf_die_eq_baender() {
+        // Without the shuffle/repeat zone, the freed 96 px go to the
+        // EQ bands: at 400 px each band is wider than before.
+        assert!((slider_layout(400.0).band_width - 27.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn lautstaerke_spalte_ist_breiter_und_von_den_eq_reglern_abgesetzt() {
+        let layout = slider_layout(400.0);
+        // Wide enough for the full "Volume" label at 16 px, and a
+        // clearly larger gap than between the EQ bands.
+        assert_eq!(layout.volume_width, 72.0);
+        assert_eq!(layout.volume_gap, 16.0);
+        assert!(layout.volume_gap > layout.gap);
     }
 
     #[test]
@@ -469,9 +517,70 @@ mod tests {
             slider_layout(500.0).volume_width,
             slider_layout(300.0).volume_width
         );
-        assert_eq!(
-            slider_layout(500.0).toggle_width,
-            slider_layout(300.0).toggle_width
+    }
+
+    #[test]
+    fn volume_slider_startet_auf_gleicher_hoehe_und_mittig_wie_die_eq_slider() {
+        let mut app = App::new();
+        let state = app.player.state();
+        let layout = slider_layout(460.0);
+        let (mut band_rect, mut volume_rect, mut volume_label_rect) = (
+            egui::Rect::NOTHING,
+            egui::Rect::NOTHING,
+            egui::Rect::NOTHING,
+        );
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(460.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(layout.gap, 4.0);
+                for band in 0..Equalizer::FREQUENCIES.len() {
+                    let response = show_eq_band(ui, &mut app, band, layout.band_width);
+                    if band == 0 {
+                        band_rect = response.rect;
+                    }
+                }
+                ui.add_space(layout.volume_gap - layout.gap);
+                let (slider_response, label_response) = transport::show_volume_column(
+                    ui,
+                    &mut app,
+                    &state,
+                    layout.volume_width,
+                    SLIDER_HEIGHT,
+                );
+                volume_rect = slider_response.rect;
+                volume_label_rect = label_response.rect;
+            });
+        });
+        output.textures_delta.clear();
+        assert!(
+            (volume_rect.top() - band_rect.top()).abs() < 0.5,
+            "Slider-Tops weichen ab: EQ {band_rect:?} Volume {volume_rect:?}"
+        );
+        let expected_center = band_rect.left()
+            + Equalizer::FREQUENCIES.len() as f32 * layout.band_width
+            + 9.0 * layout.gap
+            + layout.volume_gap
+            + layout.volume_width / 2.0;
+        assert!(
+            (volume_rect.center().x - expected_center).abs() < 1.0,
+            "Volume-Slider nicht mittig in seiner Spalte: EQ {band_rect:?} Volume {volume_rect:?} erwartete Mitte {expected_center}"
+        );
+        // The percentage must stay on one line (not wrap into
+        // several lines in a narrow rect) and be centred too.
+        assert!(
+            volume_label_rect.height() < 30.0,
+            "Prozent-Label umbrechen: {volume_label_rect:?}"
+        );
+        assert!(
+            (volume_label_rect.center().x - expected_center).abs() < 1.0,
+            "Prozent-Label nicht mittig: {volume_label_rect:?} erwartete Mitte {expected_center}"
         );
     }
 

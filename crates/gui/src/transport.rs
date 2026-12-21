@@ -1,8 +1,7 @@
-//! Transport controls: the fixed icon row (play/pause, previous/next)
-//! and the full-width seek slider in the top panel, plus the vertical
-//! main-volume slider and the stacked shuffle/repeat toggles that live
-//! in the right panel next to the EQ sliders — all wired to
-//! [`core::player::Player`].
+//! Transport controls: the fixed icon row (previous, play/pause, next,
+//! shuffle, repeat) and the full-width seek slider in the top panel,
+//! plus the vertical main-volume slider in the right panel next to
+//! the EQ sliders — all wired to [`core::player::Player`].
 //!
 //! The seek and volume sliders are plain [`egui::Slider`]s, so clicking
 //! and dragging both work. Every control is disabled when there is
@@ -12,6 +11,7 @@
 use core::player::PlayerState;
 use core::queue::Repeat;
 use eframe::egui;
+use eframe::egui::NumExt;
 
 use crate::app::App;
 
@@ -119,6 +119,31 @@ pub fn repeat_is_active(repeat: Repeat) -> bool {
 /// Fixed size of the transport buttons in the icon row below the seek
 /// bar: the row is not scaled to the panel width.
 const TRANSPORT_BUTTON_SIZE: egui::Vec2 = egui::vec2(72.0, 36.0);
+/// Number of buttons in the icon row: Zurück, Play/Pause, Weiter,
+/// Shuffle, Repeat.
+const TRANSPORT_BUTTON_COUNT: usize = 5;
+
+/// Width of the whole fixed-size icon row at `item_spacing`, used to
+/// centre the group in the top panel.
+fn transport_group_width(item_spacing: f32) -> f32 {
+    TRANSPORT_BUTTON_COUNT as f32 * TRANSPORT_BUTTON_SIZE.x
+        + (TRANSPORT_BUTTON_COUNT as f32 - 1.0) * item_spacing
+}
+
+/// Label above the main-volume slider, spelled out so the slider is
+/// recognisable as the master volume at a glance.
+pub const VOLUME_LABEL: &str = "Volume";
+/// Font size of [`VOLUME_LABEL`]: the same 16 px as the playing
+/// track's title in the central panel.
+pub const VOLUME_LABEL_FONT_SIZE: f32 = 16.0;
+/// Bright (white) colour of [`VOLUME_LABEL`], like the track title
+/// stands out from the body text around it.
+pub const VOLUME_LABEL_COLOR: egui::Color32 = egui::Color32::WHITE;
+/// Height of the header row above the sliders. The volume column
+/// puts its label in a row of this height; the EQ bands reserve an
+/// empty row of the same height, so every slider starts at the same
+/// top. Tall enough for the 16 px label with slack.
+pub const VOLUME_HEADER_HEIGHT: f32 = 24.0;
 
 /// Width of the seek slider inside a row of `available_width`, given
 /// the *measured* widths of the time labels at both ends and the
@@ -159,7 +184,9 @@ fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
 }
 
 /// Fixed, icon-only transport row (bottom of the top panel):
-/// Zurück, Play/Pause, Weiter — centred, fixed button size.
+/// Zurück, Play/Pause, Weiter, Shuffle, Repeat — centred, fixed
+/// button size. Shuffle and repeat belong here with the other
+/// playback controls; their active state is shown by a lighter fill.
 pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let enabled = enabled_for(app, state);
     let has_track = state.current_track.is_some();
@@ -167,7 +194,7 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     // left edge of the allocate_ui child), so centre the fixed-width
     // group explicitly with a leading space.
     ui.horizontal(|ui| {
-        let group_width = 3.0 * TRANSPORT_BUTTON_SIZE.x + 2.0 * ui.spacing().item_spacing.x;
+        let group_width = transport_group_width(ui.spacing().item_spacing.x);
         ui.add_space(((ui.available_width() - group_width) / 2.0).max(0.0));
         if ui
             .add_enabled(
@@ -202,6 +229,44 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
             .clicked()
         {
             app.player.next();
+        }
+        if ui
+            .add_enabled(
+                enabled.shuffle,
+                egui::Button::new(shuffle_icon())
+                    .min_size(TRANSPORT_BUTTON_SIZE)
+                    .selected(state.shuffle)
+                    .fill(if state.shuffle {
+                        egui::Color32::from_rgb(80, 80, 92)
+                    } else {
+                        egui::Color32::from_rgb(45, 45, 52)
+                    }),
+            )
+            .on_hover_text(if state.shuffle {
+                "Shuffle aus"
+            } else {
+                "Shuffle ein"
+            })
+            .clicked()
+        {
+            app.player.set_shuffle(!state.shuffle);
+        }
+        if ui
+            .add_enabled(
+                enabled.repeat,
+                egui::Button::new(repeat_icon(state.repeat))
+                    .min_size(TRANSPORT_BUTTON_SIZE)
+                    .selected(repeat_is_active(state.repeat))
+                    .fill(if repeat_is_active(state.repeat) {
+                        egui::Color32::from_rgb(80, 80, 92)
+                    } else {
+                        egui::Color32::from_rgb(45, 45, 52)
+                    }),
+            )
+            .on_hover_text(repeat_label(state.repeat))
+            .clicked()
+        {
+            app.player.set_repeat(next_repeat(state.repeat));
         }
     });
 }
@@ -247,117 +312,118 @@ pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
 /// Vertical main-volume column (right panel, next to the EQ sliders),
 /// `slider_height` tall. Thicker than the EQ sliders by allocation:
 /// the caller gives this column a wider rect than one EQ band.
+/// Returns the slider's and the percentage label's responses.
 pub fn show_volume_column(
     ui: &mut egui::Ui,
     app: &mut App,
     state: &PlayerState,
     width: f32,
     slider_height: f32,
-) {
+) -> (egui::Response, egui::Response) {
     let enabled = enabled_for(app, state);
-    // `allocate_ui` inherits the caller's layout (horizontal in the
-    // EQ slider row), so force a top-down layout here — otherwise
-    // label, slider and % end up side by side.
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, slider_height + 36.0),
-        egui::Layout::top_down(egui::Align::Center),
-        |ui| {
-            ui.label("Vol.");
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, slider_height),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    let mut volume = state.volume;
-                    let response = ui.add_enabled(
-                        enabled.volume,
-                        egui::Slider::new(&mut volume, 0.0..=1.0)
-                            .vertical()
-                            .show_value(false),
-                    );
-                    if response.changed() {
-                        app.set_volume(volume);
-                        // A plain click jumps the value without dragging:
-                        // persist it right away. (During a drag `changed()`
-                        // fires on every frame with `dragged()` true, so do
-                        // not persist there.)
-                        if !response.dragged() && app.remember_volume {
-                            app.persist_settings();
-                        }
-                    }
-                    // On the release frame the value is already final, so
-                    // `changed()` is false; persist the dragged-to volume
-                    // here, once per gesture instead of on every drag frame.
-                    if response.drag_stopped() && app.remember_volume {
+    // Built exactly like an EQ band (`ui.vertical` + `allocate_ui`
+    // rows): `allocate_ui_with_layout` with a tall desired height
+    // centres its frame in the horizontal row's initial height and
+    // shifts the whole column down by one row, while a `vertical`
+    // scope always starts at the row's top.
+    ui.vertical(|ui| {
+        // Header row of fixed height (the EQ bands reserve the same
+        // height, empty), so the slider starts at the same top as
+        // every EQ slider. The label is centred in it and styled
+        // like the playing track's title, so it reads as the master
+        // volume, not as one more EQ band.
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, VOLUME_HEADER_HEIGHT),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(VOLUME_HEADER_HEIGHT);
+                ui.label(
+                    egui::RichText::new(VOLUME_LABEL)
+                        .strong()
+                        .size(VOLUME_LABEL_FONT_SIZE)
+                        .color(VOLUME_LABEL_COLOR),
+                );
+            },
+        );
+        let slider_and_volume = ui
+            .allocate_ui(egui::vec2(width, slider_height), |ui| {
+                // Reserve the column width: `allocate_ui` only reserves
+                // the space actually used, and a vertical slider is only
+                // as wide as its handle, so without this the column
+                // shrinks and the row bunches up on the left.
+                ui.set_min_width(width);
+                // Reserve the slider height too, so the column cursor
+                // moves below the slider (the centred child Ui does not
+                // advance the parent cursor) and the percentage label
+                // below does not overlap the slider.
+                ui.set_min_height(slider_height);
+                // A vertical slider takes its length from
+                // `spacing.slider_width` (100 px by default), so set it
+                // to the slider height or the slider stays shorter than
+                // its allocated row.
+                ui.spacing_mut().slider_width = slider_height;
+                // A vertical slider is always placed left-aligned in its
+                // parent, so give it a child Ui whose rect is centred in
+                // the column (offset by half the remaining width). The
+                // thickness is the same value the slider uses for its
+                // desired size.
+                let thickness = ui
+                    .text_style_height(&egui::TextStyle::Body)
+                    .at_least(ui.spacing().interact_size.y);
+                let origin = ui.cursor().min;
+                let slider_rect = egui::Rect::from_min_max(
+                    egui::pos2(origin.x + ((width - thickness) / 2.0).max(0.0), origin.y),
+                    egui::pos2(
+                        origin.x + ((width + thickness) / 2.0),
+                        origin.y + slider_height,
+                    ),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(slider_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                let mut volume = state.volume;
+                let response = child.add_enabled(
+                    enabled.volume,
+                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                        .vertical()
+                        .show_value(false),
+                );
+                if response.changed() {
+                    app.set_volume(volume);
+                    // A plain click jumps the value without dragging:
+                    // persist it right away. (During a drag `changed()`
+                    // fires on every frame with `dragged()` true, so do
+                    // not persist there.)
+                    if !response.dragged() && app.remember_volume {
                         app.persist_settings();
                     }
-                    ui.label(format!(
-                        "{} %",
-                        (volume.clamp(0.0, 1.0) * 100.0).round() as u32
-                    ));
-                },
-            );
-        },
-    );
-}
-
-/// Shuffle and repeat stacked vertically in one column next to the
-/// volume slider (right panel). Shuffle is at the top, repeat is
-/// aligned with the bottom of the volume slider.
-pub fn show_mode_toggles(
-    ui: &mut egui::Ui,
-    app: &mut App,
-    state: &PlayerState,
-    width: f32,
-    slider_height: f32,
-) {
-    let enabled = enabled_for(app, state);
-    // Force top-down: `allocate_ui` would inherit the caller's
-    // horizontal layout and place the buttons side by side.
-    // Neutral fills instead of egui's selection colour.
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, slider_height + 36.0),
-        egui::Layout::top_down(egui::Align::Center),
-        |ui| {
-            ui.add_space(16.0);
-            let shuffle_resp = ui
-                .add_enabled(
-                    enabled.shuffle,
-                    egui::Button::new(shuffle_icon())
-                        .min_size(egui::vec2(width, 36.0))
-                        .selected(state.shuffle)
-                        .fill(if state.shuffle {
-                            egui::Color32::from_rgb(80, 80, 92)
-                        } else {
-                            egui::Color32::from_rgb(45, 45, 52)
-                        }),
-                )
-                .on_hover_text(if state.shuffle {
-                    "Shuffle aus"
-                } else {
-                    "Shuffle ein"
-                });
-            ui.add_space((slider_height - 72.0).max(0.0));
-            let repeat_resp = ui
-                .add_enabled(
-                    enabled.repeat,
-                    egui::Button::new(repeat_icon(state.repeat))
-                        .min_size(egui::vec2(width, 36.0))
-                        .selected(repeat_is_active(state.repeat))
-                        .fill(if repeat_is_active(state.repeat) {
-                            egui::Color32::from_rgb(80, 80, 92)
-                        } else {
-                            egui::Color32::from_rgb(45, 45, 52)
-                        }),
-                )
-                .on_hover_text(repeat_label(state.repeat));
-            if shuffle_resp.clicked() {
-                app.player.set_shuffle(!state.shuffle);
-            }
-            if repeat_resp.clicked() {
-                app.player.set_repeat(next_repeat(state.repeat));
-            }
-        },
-    );
+                }
+                // On the release frame the value is already final, so
+                // `changed()` is false; persist the dragged-to volume
+                // here, once per gesture instead of on every drag frame.
+                if response.drag_stopped() && app.remember_volume {
+                    app.persist_settings();
+                }
+                (response, volume)
+            })
+            .inner;
+        let (slider_response, volume) = slider_and_volume;
+        // Percentage below the slider, in the full column width (not
+        // in the slider's narrow child Ui, where "100 %" would wrap
+        // onto several lines), centred like the label above.
+        let label_response = ui
+            .with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.label(format!(
+                    "{} %",
+                    (volume.clamp(0.0, 1.0) * 100.0).round() as u32
+                ))
+            })
+            .inner;
+        (slider_response, label_response)
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -416,6 +482,30 @@ mod tests {
     #[test]
     fn transport_buttons_sind_um_50_prozent_breiter() {
         assert_eq!(TRANSPORT_BUTTON_SIZE, egui::vec2(72.0, 36.0));
+    }
+
+    #[test]
+    fn volume_label_ist_ausgeschrieben_hell_und_16_px_wie_der_titel() {
+        assert_eq!(VOLUME_LABEL, "Volume");
+        assert_eq!(VOLUME_LABEL_FONT_SIZE, 16.0);
+        assert_eq!(VOLUME_LABEL_COLOR, egui::Color32::WHITE);
+    }
+
+    #[test]
+    fn volume_kopfzeile_passt_zum_label_und_richtet_die_slider_aus() {
+        // The header row must hold the 16 px label with slack, and
+        // EQ bands reserve the same header height so every slider
+        // starts at the same top.
+        assert_eq!(VOLUME_HEADER_HEIGHT, 24.0);
+    }
+
+    #[test]
+    fn controls_gruppe_enthaelt_auch_shuffle_und_repeat() {
+        // Zurück, Play/Pause, Weiter, Shuffle, Repeat — eine mittig
+        // zentrierte Gruppe gleich großer Buttons.
+        assert_eq!(TRANSPORT_BUTTON_COUNT, 5);
+        assert_eq!(transport_group_width(6.0), 5.0 * 72.0 + 4.0 * 6.0);
+        assert_eq!(transport_group_width(0.0), 360.0);
     }
 
     #[test]

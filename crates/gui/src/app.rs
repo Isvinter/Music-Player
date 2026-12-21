@@ -1,8 +1,8 @@
 //! Application state and Layout 2.
 //!
 //! Panels: top = visualizer, full-width seek and the fixed icon
-//! transport row, right = EQ + vertical main volume + stacked
-//! shuffle/repeat + settings, bottom = playlist panel, central =
+//! transport row (including shuffle/repeat), right = EQ + vertical
+//! main volume + settings, bottom = playlist panel, central =
 //! current track details. All panels are `resizable(true)` with
 //! minimum sizes.
 //!
@@ -132,8 +132,8 @@ pub struct App {
     /// Last playlist-panel status (added/removed/saved, load errors);
     /// shown in the bottom panel until the next status replaces it.
     pub playlist_status: Option<String>,
-    /// Row selected in the selected playlist, if any.
-    pub selected_row: Option<usize>,
+    /// Rows selected in the selected playlist (runtime only).
+    pub selection: crate::playlist_panel::RowSelection,
     /// Whether the "new playlist" dialog is open, and its name buffer.
     pub show_new_playlist: bool,
     pub new_playlist_name: String,
@@ -229,7 +229,7 @@ impl App {
             has_output_device,
             store,
             playlist_status,
-            selected_row: None,
+            selection: crate::playlist_panel::RowSelection::new(),
             show_new_playlist: false,
             new_playlist_name: String::new(),
             show_rename_playlist: false,
@@ -372,8 +372,8 @@ impl App {
         egui::Panel::right("right")
             .resizable(true)
             // The slider row distributes its width over the ten EQ
-            // bands plus the fixed volume and shuffle/repeat columns;
-            // 400 px keeps every EQ band usable at the minimum.
+            // bands plus the fixed volume column; 400 px keeps every
+            // EQ band usable at the minimum.
             .default_size(460.0)
             .min_size(400.0)
             .max_size(560.0)
