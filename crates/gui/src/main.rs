@@ -1,4 +1,5 @@
 mod app;
+mod playlist_panel;
 mod transport;
 
 fn main() -> eframe::Result {

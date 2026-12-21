@@ -2,7 +2,7 @@
 //!
 //! Panels: top = transport + seek + volume (plus the visualizer
 //! placeholder, Task 14), right = EQ + settings placeholders (Tasks
-//! 13/14), bottom = playlist placeholder (Task 12), central = current
+//! 13/14), bottom = playlist panel (Task 12), central = current
 //! track details. All panels are `resizable(true)` with minimum sizes.
 //!
 //! Playback is driven by `core::player::Player`. When no audio output
@@ -16,9 +16,10 @@ use std::time::Duration;
 use core::equalizer::Equalizer;
 use core::output::PlayerOutput;
 use core::player::{PlaybackEngine, Player, PlayerState};
-use core::playlist::Playlist;
+use core::playlist::{Playlist, PlaylistStore};
 use eframe::egui;
 
+use crate::playlist_panel;
 use crate::transport;
 
 /// Applies the dark, compact theme: dark visuals with tighter item
@@ -93,25 +94,74 @@ pub struct App {
     pub last_message: Option<String>,
     /// Whether a real audio output device was available at startup.
     pub has_output_device: bool,
+    /// Playlist persistence (JSON in the app data directory).
+    pub store: PlaylistStore,
+    /// Last playlist-panel status (added/removed/saved, load errors);
+    /// shown in the bottom panel until the next status replaces it.
+    pub playlist_status: Option<String>,
+    /// Row selected in the selected playlist, if any.
+    pub selected_row: Option<usize>,
+    /// Whether the "new playlist" dialog is open, and its name buffer.
+    pub show_new_playlist: bool,
+    pub new_playlist_name: String,
+    /// Whether the "rename playlist" dialog is open, and its buffer.
+    pub show_rename_playlist: bool,
+    pub rename_playlist_name: String,
+    /// Whether the "delete playlist" confirmation dialog is open.
+    pub show_delete_playlist: bool,
 }
 
 impl App {
     pub fn new() -> Self {
         let (player, has_output_device) = create_player();
+        // Load persisted playlists; a missing file yields an empty
+        // list, a corrupt or unreadable one starts empty with a
+        // message instead of crashing (see Task 4 / review focus).
+        let store = PlaylistStore::default();
+        let (playlists, playlist_status) = match store.load() {
+            Ok(playlists) => (playlists, None),
+            Err(core::playlist::StoreError::Corrupt) => (
+                Vec::new(),
+                Some("Playlist-Datei ist beschädigt – Playlists wurden nicht geladen.".to_owned()),
+            ),
+            Err(core::playlist::StoreError::Io(error)) => (
+                Vec::new(),
+                Some(format!("Playlists konnten nicht geladen werden: {error}")),
+            ),
+        };
         App {
             player,
-            playlists: Vec::new(),
+            playlists,
             selected: 0,
             eq: Equalizer::default(),
             visualizer_bars: 32,
             visualizer_gradient: false,
             last_message: None,
             has_output_device,
+            store,
+            playlist_status,
+            selected_row: None,
+            show_new_playlist: false,
+            new_playlist_name: String::new(),
+            show_rename_playlist: false,
+            rename_playlist_name: String::new(),
+            show_delete_playlist: false,
         }
     }
 
-    fn selected_playlist(&self) -> Option<&Playlist> {
-        self.playlists.get(self.selected)
+    /// Saves `playlists` atomically via [`PlaylistStore::save`]. On
+    /// failure the error is stored in `playlist_status` and `false`
+    /// is returned, so callers only report success when this is true.
+    pub fn persist_playlists(&mut self) -> bool {
+        match self.store.save(&self.playlists) {
+            Ok(()) => true,
+            Err(error) => {
+                self.playlist_status = Some(format!(
+                    "Playlists konnten nicht gespeichert werden: {error}"
+                ));
+                false
+            }
+        }
     }
 
     fn show_top_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
@@ -180,30 +230,13 @@ impl App {
             });
     }
 
-    fn show_bottom_panel(&self, ui: &mut egui::Ui) {
+    fn show_bottom_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
         egui::Panel::bottom("playlist")
             .resizable(true)
             .default_size(380.0)
             .min_size(140.0)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.heading("Playlist");
-                        match self.selected_playlist() {
-                            Some(playlist) => {
-                                ui.label(format!(
-                                    "{} — {} Titel (Platzhalter bis Task 12)",
-                                    playlist.name,
-                                    playlist.tracks.len()
-                                ));
-                            }
-                            None => {
-                                ui.label("Keine Playlists (Platzhalter bis Task 12).");
-                            }
-                        }
-                        ui.label(format!("{} Playlist(s) geladen.", self.playlists.len()));
-                    });
+                playlist_panel::show(ui, self, state);
             });
     }
 
@@ -260,7 +293,7 @@ impl eframe::App for App {
 
         self.show_top_panel(ui, &state);
         self.show_right_panel(ui);
-        self.show_bottom_panel(ui);
+        self.show_bottom_panel(ui, &state);
         self.show_central_panel(ui, &state);
     }
 }
