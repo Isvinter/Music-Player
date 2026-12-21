@@ -199,8 +199,25 @@ impl Player {
     /// the next `play`). Missing or unreadable tracks are skipped and
     /// reported in the next [`Player::state`]'s `message`.
     pub fn play(&mut self, playlist: &Playlist) {
-        self.queue = Queue::from_playlist(playlist, self.shuffle);
-        self.queue.repeat = self.repeat;
+        let queue = Queue::from_playlist(playlist, self.shuffle);
+        self.start_from_queue(playlist, queue);
+    }
+
+    /// Starts playback of `playlist` at `start_index`, so the clicked
+    /// track plays first and the remaining tracks follow in queue order
+    /// (rotated playlist order without shuffle; a shuffled remainder
+    /// with shuffle). See [`Queue::from_playlist_at`]. The stored
+    /// playlist order is untouched — the queue is a snapshot. Missing
+    /// or unreadable tracks are skipped as with [`Player::play`]; an
+    /// out-of-range `start_index` clamps to the last track.
+    pub fn play_from(&mut self, playlist: &Playlist, start_index: usize) {
+        let queue = Queue::from_playlist_at(playlist, self.shuffle, start_index);
+        self.start_from_queue(playlist, queue);
+    }
+
+    fn start_from_queue(&mut self, playlist: &Playlist, mut queue: Queue) {
+        queue.repeat = self.repeat;
+        self.queue = queue;
         self.tracks = playlist.tracks.clone();
         self.current_track = None;
         if self.queue.is_empty() {
@@ -729,6 +746,107 @@ mod tests {
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(snapshot.message.is_some());
+    }
+
+    #[test]
+    fn play_from_ohne_shuffle_startet_beim_geklickten_und_rotiert_weiter() {
+        let dir = temp_dir();
+        let first = existing_file(&dir.path, "First.mp3");
+        let second = existing_file(&dir.path, "Second.mp3");
+        let third = existing_file(&dir.path, "Third.mp3");
+        let fourth = existing_file(&dir.path, "Fourth.mp3");
+        let mut playlist = Playlist::new("Test");
+        for path in [&first, &second, &third, &fourth] {
+            playlist.add(track_at(path));
+        }
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_from(&playlist, 2);
+
+        assert_eq!(lock(&state).played, vec![third.clone()]);
+        assert_eq!(player.state().current_track.unwrap().title, "Third");
+
+        // Remaining tracks follow in playlist order, wrapping around.
+        player.next();
+        assert_eq!(player.state().current_track.unwrap().title, "Fourth");
+        player.next();
+        assert_eq!(player.state().current_track.unwrap().title, "First");
+        player.next();
+        assert_eq!(player.state().current_track.unwrap().title, "Second");
+        assert_eq!(
+            lock(&state).played,
+            vec![third, fourth, first, second],
+            "clicked track first, then rotated queue order"
+        );
+        // The stored playlist order is untouched.
+        let titles: Vec<&str> = playlist.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["First", "Second", "Third", "Fourth"]);
+    }
+
+    #[test]
+    fn play_from_mit_shuffle_spielt_geklickten_titel_zuerst() {
+        let dir = temp_dir();
+        let mut paths = Vec::new();
+        let mut playlist = Playlist::new("Test");
+        for name in ["One.mp3", "Two.mp3", "Three.mp3", "Four.mp3", "Five.mp3"] {
+            let path = existing_file(&dir.path, name);
+            paths.push(path.clone());
+            playlist.add(track_at(&path));
+        }
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.set_shuffle(true);
+        player.play_from(&playlist, 2);
+
+        assert_eq!(
+            lock(&state).played,
+            vec![paths[2].clone()],
+            "clicked track must play first even with shuffle on"
+        );
+        assert_eq!(player.state().current_track.unwrap().title, "Three");
+
+        // Advancing visits every remaining track exactly once, then stops.
+        let mut visited = vec![paths[2].clone()];
+        while player.state().current_track.is_some() {
+            player.next();
+            if let Some(current) = &player.state().current_track {
+                visited.push(current.path.clone());
+            }
+        }
+        assert_eq!(
+            visited.len(),
+            paths.len(),
+            "all tracks played once: {visited:?}"
+        );
+        let mut sorted_visited = visited.clone();
+        sorted_visited.sort();
+        let mut sorted_paths = paths.clone();
+        sorted_paths.sort();
+        assert_eq!(sorted_visited, sorted_paths);
+        assert_eq!(
+            lock(&state).played.len(),
+            paths.len(),
+            "mock saw each track exactly once"
+        );
+    }
+
+    #[test]
+    fn play_from_ohne_shuffle_überspringt_fehlenden_start_titel() {
+        let dir = temp_dir();
+        let missing = dir.path.join("Gone.mp3");
+        let present = existing_file(&dir.path, "Present.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&missing));
+        playlist.add(track_at(&present));
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_from(&playlist, 0);
+
+        assert_eq!(lock(&state).played, vec![present.clone()]);
+        assert_eq!(player.state().current_track.unwrap().path, present);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 //! each row has a grip handle as drag source and the whole row as a
 //! drop zone, so dropping a row onto another moves it there.
 //! Double-clicking a row starts playback of the playlist starting at
-//! that track (via a rotated clone, so the stored order is untouched).
+//! that track (via [`core::player::Player::play_from`], so the stored
+//! order is untouched and the clicked track plays first, with or
+//! without shuffle).
 //! The list is virtualized with [`egui::ScrollArea::show_rows`] so
 //! thousands of tracks only render the visible ones, and missing
 //! files are only probed for visible rows.
@@ -301,8 +303,10 @@ pub fn handle_add_paths(app: &mut App, paths: &[PathBuf]) {
 }
 
 /// Starts playback of the playlist at `playlist_index`, beginning at
-/// `track_index`. A rotated clone is played so the stored playlist
-/// order stays unchanged; [`Player::play`] skips missing files.
+/// `track_index`. [`Player::play_from`] keeps the stored playlist
+/// order unchanged, plays the clicked track first (rotated queue order
+/// without shuffle, shuffled remainder with shuffle) and skips
+/// missing files.
 fn play_from_index(app: &mut App, playlist_index: usize, track_index: usize) {
     let Some(playlist) = app.playlists.get(playlist_index).cloned() else {
         return;
@@ -310,12 +314,8 @@ fn play_from_index(app: &mut App, playlist_index: usize, track_index: usize) {
     if track_index >= playlist.tracks.len() {
         return;
     }
-    let mut playback = playlist;
-    if track_index != 0 {
-        playback.move_entry(track_index, 0);
-    }
     app.selected_row = Some(track_index);
-    app.player.play(&playback);
+    app.player.play_from(&playlist, track_index);
 }
 
 fn show_dialogs(ui: &mut egui::Ui, app: &mut App) {

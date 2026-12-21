@@ -301,7 +301,9 @@ impl App {
         egui::Panel::right("right")
             .resizable(true)
             .default_size(320.0)
-            .min_size(220.0)
+            // 10 EQ bands at 26 px plus inter-band spacing need ~278 px;
+            // 220 clipped the last bands at the minimum.
+            .min_size(300.0)
             .max_size(520.0)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()

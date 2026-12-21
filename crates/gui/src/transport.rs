@@ -140,7 +140,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
             enabled.seek,
             egui::Slider::new(&mut seek, 0.0..=duration.max(1.0)).show_value(false),
         );
-        if response.changed() {
+        // `AudioSource::seek` blocks the UI thread until the decoder
+        // thread has applied the seek, so do not seek on every drag
+        // frame (on the discard fallback that decodes up to the target
+        // per frame). Seek on a plain click and once on release:
+        // `drag_stopped()` still updates `seek` from the pointer
+        // position in this frame, so it carries the final value.
+        if response.drag_stopped() || (response.changed() && !response.dragged()) {
             app.player.seek(seek);
         }
         ui.label(format_time(duration));

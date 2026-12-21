@@ -186,8 +186,16 @@ pub fn mark_selected_as_default(app: &mut App) {
         return;
     };
     app.preset_store.default_name = Some(name.clone());
-    app.persist_settings();
-    app.eq_status = Some(format!("„{name}“ als Standard markiert."));
+    if app.persist_settings() {
+        app.eq_status = Some(format!("„{name}“ als Standard markiert."));
+    } else {
+        // `persist_settings` already recorded the underlying error in
+        // `settings_status`; report the failure here too instead of
+        // claiming success.
+        app.eq_status = Some(format!(
+            "„{name}“ konnte nicht als Standard gespeichert werden."
+        ));
+    }
 }
 
 /// Renders the EQ panel for `app`.
@@ -303,8 +311,12 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
                 Ok(name) => {
                     app.new_preset_name.clear();
                     app.selected_preset = Some(name.clone());
-                    app.persist_settings();
-                    app.eq_status = Some(format!("Preset „{name}“ gespeichert."));
+                    if app.persist_settings() {
+                        app.eq_status = Some(format!("Preset „{name}“ gespeichert."));
+                    } else {
+                        app.eq_status =
+                            Some(format!("Preset „{name}“ konnte nicht gespeichert werden."));
+                    }
                 }
                 Err(error) => app.eq_status = Some(error),
             }
@@ -328,8 +340,13 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
                     Ok(new_name) => {
                         app.selected_preset = Some(new_name.clone());
                         app.rename_preset_name = new_name.clone();
-                        app.persist_settings();
-                        app.eq_status = Some(format!("Preset in „{new_name}“ umbenannt."));
+                        if app.persist_settings() {
+                            app.eq_status = Some(format!("Preset in „{new_name}“ umbenannt."));
+                        } else {
+                            app.eq_status = Some(format!(
+                                "Die Umbenennung in „{new_name}“ konnte nicht gespeichert werden."
+                            ));
+                        }
                     }
                     Err(error) => app.eq_status = Some(error),
                 }
@@ -348,8 +365,13 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
                 {
                     app.confirm_delete_preset = false;
                     app.selected_preset = None;
-                    app.persist_settings();
-                    app.eq_status = Some(format!("Preset „{name}“ gelöscht."));
+                    if app.persist_settings() {
+                        app.eq_status = Some(format!("Preset „{name}“ gelöscht."));
+                    } else {
+                        app.eq_status = Some(format!(
+                            "Das Löschen von „{name}“ konnte nicht gespeichert werden."
+                        ));
+                    }
                 }
                 if ui.button("Abbrechen").clicked() {
                     app.confirm_delete_preset = false;

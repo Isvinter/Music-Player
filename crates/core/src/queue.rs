@@ -57,11 +57,39 @@ impl Queue {
     pub fn from_playlist(playlist: &Playlist, shuffle: bool) -> Queue {
         let mut entries: Vec<Uuid> = playlist.tracks.iter().map(|track| track.id).collect();
         if shuffle {
-            let mut rng = rand::thread_rng();
-            for index in (1..entries.len()).rev() {
-                let swap_with = rng.gen_range(0..=index);
-                entries.swap(index, swap_with);
-            }
+            shuffle_entries(&mut entries);
+        }
+        Queue {
+            entries,
+            position: 0,
+            repeat: Repeat::Off,
+        }
+    }
+
+    /// Creates a snapshot queue from `playlist`, starting at `start_index`
+    /// (e.g. the track a double-click picked).
+    ///
+    /// Without shuffle the order is the playlist rotated left by
+    /// `start_index`: the start track first, then the following tracks,
+    /// then the tracks before the start track. With shuffle the start
+    /// track is still first; the remaining tracks follow in a shuffled
+    /// order. An out-of-range `start_index` clamps to the last track
+    /// (an empty playlist yields an empty queue).
+    pub fn from_playlist_at(playlist: &Playlist, shuffle: bool, start_index: usize) -> Queue {
+        if playlist.tracks.is_empty() {
+            return Queue::new();
+        }
+        let start_index = start_index.min(playlist.tracks.len() - 1);
+        let start_id = playlist.tracks[start_index].id;
+        let mut entries: Vec<Uuid> = playlist.tracks.iter().map(|track| track.id).collect();
+        if shuffle {
+            // Track ids are unique, so removing the start id leaves
+            // exactly the remaining tracks to shuffle.
+            entries.retain(|id| *id != start_id);
+            shuffle_entries(&mut entries);
+            entries.insert(0, start_id);
+        } else {
+            entries.rotate_left(start_index);
         }
         Queue {
             entries,
@@ -128,6 +156,15 @@ impl Queue {
     }
 }
 
+/// Fisher–Yates shuffle of `entries` in place.
+fn shuffle_entries(entries: &mut [Uuid]) {
+    let mut rng = rand::thread_rng();
+    for index in (1..entries.len()).rev() {
+        let swap_with = rng.gen_range(0..=index);
+        entries.swap(index, swap_with);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -176,6 +213,61 @@ mod tests {
         expected.sort();
         assert_eq!(shuffled, expected);
         assert!(queue.entries().contains(&queue.current().unwrap()));
+    }
+
+    #[test]
+    fn from_playlist_at_ohne_shuffle_rotiert_ab_start_titel() {
+        let (playlist, ids) = make_playlist(4);
+
+        let mut queue = Queue::from_playlist_at(&playlist, false, 2);
+
+        assert_eq!(queue.entries(), &[ids[2], ids[3], ids[0], ids[1]]);
+        assert_eq!(queue.current(), Some(ids[2]));
+        assert_eq!(queue.next(false), Some(ids[3]));
+        assert_eq!(queue.next(false), Some(ids[0]));
+    }
+
+    #[test]
+    fn from_playlist_at_mit_shuffle_stellt_start_titel_an_erster_stelle() {
+        let (playlist, ids) = make_playlist(6);
+
+        let mut queue = Queue::from_playlist_at(&playlist, true, 3);
+
+        assert_eq!(queue.current(), Some(ids[3]));
+        assert_eq!(queue.entries().len(), ids.len());
+        assert_eq!(queue.entries()[0], ids[3]);
+        let mut rest = queue.entries()[1..].to_vec();
+        rest.sort();
+        let mut expected: Vec<Uuid> = ids.iter().copied().filter(|id| *id != ids[3]).collect();
+        expected.sort();
+        assert_eq!(
+            rest, expected,
+            "remaining tracks exactly once, in some order"
+        );
+        // Advancing visits every remaining track before ending.
+        let mut visited = vec![ids[3]];
+        while let Some(id) = queue.next(false) {
+            visited.push(id);
+        }
+        let mut sorted_visited = visited.clone();
+        sorted_visited.sort();
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        assert_eq!(sorted_visited, sorted_ids);
+    }
+
+    #[test]
+    fn from_playlist_at_bei_null_und_außerhalb_des_bereichs() {
+        let (playlist, ids) = make_playlist(3);
+
+        assert_eq!(Queue::from_playlist_at(&playlist, false, 0).entries(), &ids);
+        // Out-of-range clamps to the last track.
+        assert_eq!(
+            Queue::from_playlist_at(&playlist, false, 99).entries(),
+            &[ids[2], ids[0], ids[1]]
+        );
+        let empty = Playlist::new("Leer");
+        assert!(Queue::from_playlist_at(&empty, true, 0).is_empty());
     }
 
     #[test]

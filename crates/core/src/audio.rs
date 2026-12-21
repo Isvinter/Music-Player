@@ -853,37 +853,14 @@ mod tests {
         TempFile { path, dir }
     }
 
-    /// Generates a real 1.2 s stereo MP3 with ffmpeg, or `None` when ffmpeg
-    /// is not available (fixture-backed tests then skip; Task 15 adds a
-    /// committed fixture).
-    fn tone_fixture() -> Option<TempFile> {
-        let dir = unique_dir();
-        let path = dir.join("tone.mp3");
-        let status = std::process::Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:duration=1.2",
-                "-ar",
-                "44100",
-                "-ac",
-                "2",
-                "-b:a",
-                "128k",
-            ])
-            .arg(&path)
-            .status()
-            .ok()?;
-        if !status.success() || !path.exists() {
-            let _ = std::fs::remove_dir(&dir);
-            return None;
-        }
-        Some(TempFile { path, dir })
+    /// Committed 10 s stereo silence fixture (44.1 kHz, 128 kbit/s),
+    /// resolved relative to this crate so the audio chain is exercised
+    /// in CI without ffmpeg.
+    fn fixture_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/silence-10s.mp3")
+            .canonicalize()
+            .expect("10 s silence fixture should exist at tests/fixtures/silence-10s.mp3")
     }
 
     /// Reads until at least one sample arrives or the deadline passes.
@@ -952,16 +929,14 @@ mod tests {
 
     #[test]
     fn seek_to_ist_idempotent() {
-        let Some(file) = tone_fixture() else {
-            return;
-        };
+        let path = fixture_path();
 
-        let mut first = Decoder::open(&file.path).expect("fixture should decode");
+        let mut first = Decoder::open(&path).expect("fixture should decode");
         assert_eq!(first.sample_rate, 44_100);
         assert_eq!(first.channels, 2);
         let duration = first.duration_secs.expect("duration should be known");
         assert!(
-            (1.0..=1.4).contains(&duration),
+            (9.0..=11.0).contains(&duration),
             "unexpected duration {duration}"
         );
 
@@ -972,7 +947,7 @@ mod tests {
             .expect("first read should succeed");
         assert!(first_read > 0 && first_read.is_multiple_of(2));
 
-        let mut second = Decoder::open(&file.path).expect("fixture should decode");
+        let mut second = Decoder::open(&path).expect("fixture should decode");
         second.seek_to(0.5).expect("second seek should succeed");
         let mut second_samples = vec![0.0_f32; 1024];
         let second_read = second
@@ -985,11 +960,7 @@ mod tests {
 
     #[test]
     fn seek_to_nan_gibt_err_und_negative_position_wird_auf_null_geklammert() {
-        let Some(file) = tone_fixture() else {
-            return;
-        };
-
-        let mut decoder = Decoder::open(&file.path).expect("fixture should decode");
+        let mut decoder = Decoder::open(&fixture_path()).expect("fixture should decode");
 
         assert!(decoder.seek_to(f64::NAN).is_err());
         assert!(decoder.seek_to(-1.0).is_ok());
@@ -999,12 +970,8 @@ mod tests {
 
     #[test]
     fn read_samples_am_ende_gibt_null() {
-        let Some(file) = tone_fixture() else {
-            return;
-        };
-
-        let mut decoder = Decoder::open(&file.path).expect("fixture should decode");
-        decoder.seek_to(1.19).expect("seek near end should succeed");
+        let mut decoder = Decoder::open(&fixture_path()).expect("fixture should decode");
+        decoder.seek_to(9.9).expect("seek near end should succeed");
 
         let mut out = vec![0.0_f32; 1024];
         let mut total = 0;
@@ -1063,12 +1030,8 @@ mod tests {
 
     #[test]
     fn audio_source_spielt_pausiert_fortsetzt_seekt_und_stoppt() {
-        let Some(file) = tone_fixture() else {
-            return;
-        };
-
         let mut source = AudioSource::new();
-        source.play(&file.path).expect("play should succeed");
+        source.play(&fixture_path()).expect("play should succeed");
         assert!(source.is_playing());
         assert_eq!(source.sample_rate(), 44_100);
         assert_eq!(source.channels(), 2);
@@ -1095,14 +1058,10 @@ mod tests {
 
     #[test]
     fn audio_source_drop_waehrend_wiedergabe_beendet_prompt() {
-        let Some(file) = tone_fixture() else {
-            return;
-        };
-
         let start = Instant::now();
         {
             let mut source = AudioSource::new();
-            source.play(&file.path).expect("play should succeed");
+            source.play(&fixture_path()).expect("play should succeed");
             // Let the decoder fill the ring buffer without any consumer
             // draining it, so Drop must close a full, actively decoding
             // thread rather than an idle one.
@@ -1117,17 +1076,13 @@ mod tests {
 
     #[test]
     fn audio_source_is_finished_nur_nach_entleerung_des_ringpuffers() {
-        let Some(file) = tone_fixture() else {
-            return;
-        };
-
         let mut source = AudioSource::new();
         assert!(!source.is_finished(), "no track loaded yet");
 
-        source.play(&file.path).expect("play should succeed");
-        // Nothing has been consumed, so the ring holds samples (and the
-        // 1.2 s fixture decodes quickly): not finished, even once the
-        // decoder has reached the end of the stream.
+        source.play(&fixture_path()).expect("play should succeed");
+        // Nothing has been consumed, so the ring holds samples: not
+        // finished, even once the decoder has reached the end of the
+        // stream.
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             !source.is_finished(),
