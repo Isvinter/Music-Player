@@ -401,6 +401,10 @@ struct SharedState {
     /// or after a seek.
     generation: u64,
     playing: bool,
+    /// The decoder reached the end of the stream (or an unrecoverable
+    /// decode error). Samples may still be buffered; see
+    /// [`AudioSource::is_finished`].
+    finished: bool,
     /// Frames decoded and pushed into the ring buffer since open/seek.
     decoded_frames: u64,
     sample_rate: u32,
@@ -430,6 +434,7 @@ enum Command {
 
 fn reset_track_state(state: &mut SharedState) {
     state.playing = false;
+    state.finished = false;
     state.decoded_frames = 0;
     state.sample_rate = 0;
     state.channels = 0;
@@ -463,6 +468,7 @@ fn run_decoder_thread(
                             state.duration_secs = opened.duration_secs;
                             state.decoded_frames = 0;
                             state.playing = true;
+                            state.finished = false;
                             decoder = Some(opened);
                             paused = false;
                             let _ = reply.send(Ok(()));
@@ -483,6 +489,7 @@ fn run_decoder_thread(
                             let mut state = shared.lock().unwrap();
                             state.decoded_frames = decoder.position_frames();
                             state.playing = !paused;
+                            state.finished = false;
                             let _ = reply.send(Ok(()));
                         }
                         Err(error) => {
@@ -536,8 +543,11 @@ fn run_decoder_thread(
         match read {
             Ok(0) => {
                 // End of stream: stop decoding, keep buffered samples
-                // available to the consumer.
-                shared.lock().unwrap().playing = false;
+                // available to the consumer. `is_playing` goes false, but
+                // `is_finished` only turns true once the ring is drained.
+                let mut state = shared.lock().unwrap();
+                state.playing = false;
+                state.finished = true;
                 decoder = None;
             }
             Ok(written) => {
@@ -546,6 +556,17 @@ fn run_decoder_thread(
                 // buffer between the check and the push.
                 let mut remaining = &scratch[..written];
                 while !remaining.is_empty() {
+                    // Check for commands / disconnect before pushing, so
+                    // a dropped sender cannot leave this loop spinning
+                    // once the ring is full and no consumer drains it.
+                    match rx.try_recv() {
+                        Ok(command) => {
+                            pending_command = Some(command);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
                     let mut state = shared.lock().unwrap();
                     if state.generation != generation {
                         break;
@@ -560,16 +581,24 @@ fn run_decoder_thread(
                         break;
                     }
                     // Buffer full: wait briefly and re-check commands.
-                    if let Ok(command) = rx.recv_timeout(Duration::from_millis(5)) {
-                        pending_command = Some(command);
-                        break;
+                    // A disconnected channel must exit, not fall through
+                    // and busy-spin.
+                    match rx.recv_timeout(Duration::from_millis(5)) {
+                        Ok(command) => {
+                            pending_command = Some(command);
+                            break;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 }
             }
             Err(_) => {
                 // Unrecoverable decode error: end this track quietly
                 // rather than spinning on a broken stream.
-                shared.lock().unwrap().playing = false;
+                let mut state = shared.lock().unwrap();
+                state.playing = false;
+                state.finished = true;
                 decoder = None;
             }
         }
@@ -598,6 +627,7 @@ impl AudioSource {
         let shared = Arc::new(Mutex::new(SharedState {
             generation: 0,
             playing: false,
+            finished: false,
             decoded_frames: 0,
             sample_rate: 0,
             channels: 0,
@@ -721,9 +751,26 @@ impl AudioSource {
     }
 
     /// Whether the decoder thread is currently decoding (not paused,
-    /// stopped, or at end of stream).
+    /// stopped, or at end of stream). This goes `false` as soon as the
+    /// decoder reaches the end of the stream, even while samples remain
+    /// buffered — advance to the next track on [`AudioSource::is_finished`],
+    /// not on `!is_playing()`.
     pub fn is_playing(&self) -> bool {
         self.shared.lock().unwrap().playing
+    }
+
+    /// Whether the current track has fully played out: the decoder
+    /// reached the end of the stream *and* the ring buffer has been
+    /// drained by [`AudioSource::read_samples`]. `false` when no track is
+    /// loaded (never played, stopped, or failed to open). Callers
+    /// advancing to the next track should wait for this, otherwise they
+    /// would clear the buffered tail with `play`.
+    pub fn is_finished(&self) -> bool {
+        let state = self.shared.lock().unwrap();
+        if !state.finished || state.sample_rate == 0 {
+            return false;
+        }
+        self.consumer.lock().unwrap().occupied_len() == 0
     }
 
     /// Pulls up to `out.len()` stereo-interleaved samples from the ring
@@ -1044,5 +1091,63 @@ mod tests {
         source.stop();
         assert!(!source.is_playing());
         assert_eq!(source.read_samples(&mut out), 0);
+    }
+
+    #[test]
+    fn audio_source_drop_waehrend_wiedergabe_beendet_prompt() {
+        let Some(file) = tone_fixture() else {
+            return;
+        };
+
+        let start = Instant::now();
+        {
+            let mut source = AudioSource::new();
+            source.play(&file.path).expect("play should succeed");
+            // Let the decoder fill the ring buffer without any consumer
+            // draining it, so Drop must close a full, actively decoding
+            // thread rather than an idle one.
+            std::thread::sleep(Duration::from_millis(200));
+            drop(source);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "dropping a playing AudioSource should terminate promptly"
+        );
+    }
+
+    #[test]
+    fn audio_source_is_finished_nur_nach_entleerung_des_ringpuffers() {
+        let Some(file) = tone_fixture() else {
+            return;
+        };
+
+        let mut source = AudioSource::new();
+        assert!(!source.is_finished(), "no track loaded yet");
+
+        source.play(&file.path).expect("play should succeed");
+        // Nothing has been consumed, so the ring holds samples (and the
+        // 1.2 s fixture decodes quickly): not finished, even once the
+        // decoder has reached the end of the stream.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !source.is_finished(),
+            "buffered samples must not count as finished"
+        );
+
+        // Drain until the track is fully played out.
+        let mut out = vec![0.0_f32; 2048];
+        let mut total = 0;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !source.is_finished() && Instant::now() < deadline {
+            total += source.read_samples(&mut out);
+            if total == 0 && !source.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(total > 0, "expected samples while draining");
+        assert!(source.is_finished(), "ring drained after EOF");
+
+        source.stop();
+        assert!(!source.is_finished(), "stopped track is not finished");
     }
 }
