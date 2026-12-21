@@ -1,7 +1,7 @@
 //! Application state and Layout 2.
 //!
-//! Panels: top = transport + seek + volume (plus the visualizer
-//! placeholder, Task 14), right = EQ + settings panels (Task 13),
+//! Panels: top = transport + seek + volume plus the visualizer
+//! (Task 14), right = EQ + settings panels (Task 13),
 //! bottom = playlist panel (Task 12), central = current track
 //! details. All panels are `resizable(true)` with minimum sizes.
 //!
@@ -24,6 +24,7 @@ use crate::equalizer_panel;
 use crate::playlist_panel;
 use crate::settings_panel::{self, Settings, SettingsStore};
 use crate::transport;
+use crate::visualizer;
 
 /// Applies the dark, compact theme: dark visuals with tighter item
 /// spacing and window margins. Call once from the eframe creation
@@ -280,8 +281,8 @@ impl App {
             .min_size(110.0)
             .show(ui, |ui| {
                 transport::show(ui, self, state);
-                // Visualizer placeholder (Task 14): takes the remaining
-                // height so the top panel grows/shrinks with the drag.
+                // Visualizer: takes the remaining height so the top
+                // panel grows/shrinks with the drag.
                 ui.add_space(8.0);
                 let available = ui.available_size();
                 if available.y > 8.0 {
@@ -290,7 +291,7 @@ impl App {
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             ui.set_min_size(egui::vec2(available.x, available.y));
-                            ui.label("Visualisierung (Task 14)");
+                            visualizer::show(ui, self);
                         });
                 }
             });
@@ -370,10 +371,12 @@ impl eframe::App for App {
         if let Some(ref message) = state.message {
             self.last_message = Some(message.clone());
         }
-        // Repaint only while playing so the seek bar and auto-advance
-        // keep moving; idle frames are not redrawn.
+        // Repaint only while playing, at about 30 fps, so the seek
+        // bar and the visualizer keep moving; idle frames are not
+        // redrawn, so paused bars freeze and idle CPU stays near
+        // zero.
         if state.playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
         self.show_top_panel(ui, &state);

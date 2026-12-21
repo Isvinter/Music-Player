@@ -3,6 +3,7 @@ mod equalizer_panel;
 mod playlist_panel;
 mod settings_panel;
 mod transport;
+mod visualizer;
 
 fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions::default();
