@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod equalizer;
 pub mod metadata;
+pub mod output;
 pub mod playlist;
 pub mod presets;
 pub mod queue;
