@@ -455,7 +455,15 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     }
 
     if app.playlists.is_empty() {
-        ui.label("Keine Playlists. Lege eine neue Playlist an.");
+        // Fill the remaining height: without a space-taking widget the
+        // panel's Frame rect shrinks to the content height, and egui
+        // stores that as the panel's persisted size, collapsing it to
+        // its minimum on the next frame.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label("Keine Playlists. Lege eine neue Playlist an.");
+            });
         show_dialogs(ui, app);
         return;
     }
@@ -472,7 +480,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
 
     let total = app.playlists[selected_index].tracks.len();
     if total == 0 {
-        ui.label("Keine Titel. Dateien hinzufügen oder hierher ziehen.");
+        // Same fill-the-space requirement as the empty-playlists case
+        // above, so the panel does not collapse to its minimum.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label("Keine Titel. Dateien hinzufügen oder hierher ziehen.");
+            });
     } else {
         let current_id = state.current_track.as_ref().map(|track| track.id);
         let selected_row = app.selected_row;

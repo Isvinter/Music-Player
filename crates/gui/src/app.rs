@@ -286,11 +286,18 @@ impl App {
                 ui.add_space(8.0);
                 let available = ui.available_size();
                 if available.y > 8.0 {
+                    // Do NOT call `set_min_size(available)` inside the
+                    // Frame: the Frame already subtracts its margins
+                    // from `available`, so forcing the content to the
+                    // full `available` made the Frame's outer rect grow
+                    // by the margin (16 px) every frame, and egui stored
+                    // that grown size as the panel's persisted state.
+                    // The visualizer allocates the (already
+                    // margin-subtracted) available size itself.
                     egui::Frame::new()
                         .fill(egui::Color32::from_rgb(22, 22, 26))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(available.x, available.y));
                             visualizer::show(ui, self);
                         });
                 }
