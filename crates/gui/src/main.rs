@@ -1,22 +1,21 @@
-use eframe::egui;
-
-struct App;
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("MP3 Player");
-            ui.label("Hello, MP3 Player!");
-        });
-    }
-}
+mod app;
+mod transport;
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions::default();
+    let mut options = eframe::NativeOptions::default();
+    options.viewport = options
+        .viewport
+        .with_app_id("mp3_player")
+        .with_inner_size([1150.0, 800.0])
+        .with_min_inner_size([720.0, 480.0])
+        .with_resizable(true);
 
     eframe::run_native(
         "MP3 Player",
         options,
-        Box::new(|_cc| Ok(Box::new(App) as Box<dyn eframe::App>)),
+        Box::new(|cc| {
+            app::apply_theme(&cc.egui_ctx);
+            Ok(Box::new(app::App::new()) as Box<dyn eframe::App>)
+        }),
     )
 }
