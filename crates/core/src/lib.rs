@@ -4,4 +4,5 @@
 //! persistence, equalizer, playback queue semantics, and the audio
 //! pipeline (decoding, DSP, output).
 
+pub mod metadata;
 pub mod track;
