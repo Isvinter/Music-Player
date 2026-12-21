@@ -374,6 +374,21 @@ impl Default for App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Space toggles playback, like most players. `consume_key`
+        // returns false when a text field already consumed the keystroke
+        // for editing, so typing a space in a name field does nothing.
+        // When no track is loaded yet, Space starts the selected
+        // playlist, mirroring the Play button.
+        if ui
+            .ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        {
+            if self.player.state().current_track.is_some() {
+                self.player.toggle();
+            } else if let Some(playlist) = self.playlists.get(self.selected).cloned() {
+                self.player.play(&playlist);
+            }
+        }
         // Poll once per frame: state() lazily advances to the next track
         // when the current one has finished.
         let state = self.player.state();
