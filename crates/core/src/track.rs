@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// A single audio track, with metadata cached at the time it was added.
@@ -7,7 +8,7 @@ use uuid::Uuid;
 /// `title`, `artist`, `album` and `duration_secs` start as filename-derived
 /// fallback values (see [`Track::from_path_fallback`]) and are refined by
 /// ID3 extraction when available.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
     pub id: Uuid,
     pub path: PathBuf,

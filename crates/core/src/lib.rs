@@ -5,4 +5,5 @@
 //! pipeline (decoding, DSP, output).
 
 pub mod metadata;
+pub mod playlist;
 pub mod track;
