@@ -268,6 +268,14 @@ impl Player {
             return;
         };
         if id == current.id {
+            if !current.path.exists() {
+                self.message = Some(format!(
+                    "Skipped 1 file(s) that could not be played: {}",
+                    current.title
+                ));
+                self.stop_current();
+                return;
+            }
             let path = current.path.clone();
             match self.engine.play(&path) {
                 Ok(()) => {
@@ -276,7 +284,7 @@ impl Player {
                 }
                 Err(error) => {
                     self.message = Some(format!("Could not play {}: {error}", current.title));
-                    self.current_track = None;
+                    self.stop_current();
                 }
             }
             return;
@@ -386,7 +394,14 @@ impl Player {
         missing: &HashSet<Uuid>,
     ) -> bool {
         let mut skipped: Vec<String> = Vec::new();
+        let mut attempted: HashSet<Uuid> = HashSet::new();
         for _ in 0..self.queue.entries().len() {
+            // Steps can return the same id repeatedly (Repeat::One, or
+            // previous(0.0) at the first track); try each id at most once
+            // so attempts and the skipped-titles message stay deduplicated.
+            if !attempted.insert(id) {
+                break;
+            }
             let Some(track) = self.tracks.iter().find(|track| track.id == id).cloned() else {
                 self.stop_current();
                 return false;
@@ -892,6 +907,138 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("Second")),
             "deleted track should be reported: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn automatischer_uebergang_bei_repeat_one_versucht_titel_nur_einmal() {
+        let dir = temp_dir();
+        let first = existing_file(&dir.path, "First.mp3");
+        let second = existing_file(&dir.path, "Second.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&first));
+        playlist.add(track_at(&second));
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        player.set_repeat(Repeat::One);
+        mark_finished(&state);
+        // The restart target fails now; queue.next(true) returns the same
+        // id repeatedly under Repeat::One, so it must be tried once only.
+        lock(&state).fail_paths.insert(first.clone());
+
+        let snapshot = player.state();
+
+        assert_eq!(
+            lock(&state)
+                .attempts
+                .iter()
+                .filter(|path| **path == first)
+                .count(),
+            2,
+            "initial play plus exactly one restart attempt"
+        );
+        assert_eq!(lock(&state).played, vec![first]);
+        assert_eq!(snapshot.current_track, None);
+        assert!(!snapshot.playing);
+        assert!(lock(&state).stops >= 1);
+        let message = snapshot.message.expect("failed restart should be reported");
+        assert!(
+            message.contains("Skipped 1") && message.matches("First").count() == 1,
+            "skipped title must appear exactly once: {message}"
+        );
+    }
+
+    #[test]
+    fn previous_zum_ersten_titel_versucht_fehlende_datei_nur_einmal() {
+        let dir = temp_dir();
+        let first = existing_file(&dir.path, "First.mp3");
+        let second = existing_file(&dir.path, "Second.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&first));
+        playlist.add(track_at(&second));
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        player.next();
+        std::fs::remove_file(&first).expect("first should be deletable");
+        // queue.previous(0.0) at the first track returns the same id
+        // repeatedly; the missing file must be attempted only once.
+        player.previous();
+
+        let snapshot = player.state();
+        assert_eq!(lock(&state).attempts, vec![first.clone(), second.clone()]);
+        assert_eq!(lock(&state).played, vec![first.clone(), second]);
+        assert_eq!(snapshot.current_track, None);
+        assert!(!snapshot.playing);
+        assert!(lock(&state).stops >= 1);
+        let message = snapshot.message.expect("missing file should be reported");
+        assert!(
+            message.matches("First").count() == 1,
+            "skipped title must appear exactly once: {message}"
+        );
+    }
+
+    #[test]
+    fn previous_neustart_bei_geloeschter_datei_vermeidet_engine_aufruf_und_stoppt() {
+        let dir = temp_dir();
+        let first = existing_file(&dir.path, "First.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&first));
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        player.seek(4.0);
+        std::fs::remove_file(&first).expect("first should be deletable");
+        player.previous();
+
+        let snapshot = player.state();
+        assert_eq!(
+            lock(&state).attempts,
+            vec![first.clone()],
+            "restart must check existence before calling the engine"
+        );
+        assert_eq!(lock(&state).played, vec![first]);
+        assert_eq!(snapshot.current_track, None);
+        assert!(!snapshot.playing);
+        assert!(lock(&state).stops >= 1);
+        assert!(
+            snapshot
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("First")),
+            "deleted restart target should be reported: {snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn previous_neustart_bei_engine_fehler_stoppt_die_engine() {
+        let dir = temp_dir();
+        let first = existing_file(&dir.path, "First.mp3");
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&first));
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        player.seek(4.0);
+        lock(&state).fail_paths.insert(first.clone());
+        player.previous();
+
+        let snapshot = player.state();
+        assert_eq!(lock(&state).attempts, vec![first.clone(), first]);
+        assert_eq!(snapshot.current_track, None);
+        assert!(!snapshot.playing);
+        assert!(lock(&state).stops >= 1);
+        assert!(
+            snapshot
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("First")),
+            "engine failure on restart should be reported: {snapshot:?}"
         );
     }
 
