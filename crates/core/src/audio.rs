@@ -21,7 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::Time;
@@ -48,6 +48,39 @@ fn to_io_error(error: SymphoniaError) -> io::Error {
         SymphoniaError::IoError(inner) => inner,
         other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
     }
+}
+
+fn to_io_error_ureq(error: ureq::Error) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+/// Where a track is decoded from: a local file or a live HTTP(S) stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaySource {
+    File(PathBuf),
+    Url(String),
+}
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(15)))
+            .build()
+            .new_agent()
+    })
+}
+
+fn open_http_reader(url: &str) -> io::Result<Box<dyn MediaSource + Send + Sync>> {
+    let response = http_agent()
+        .get(url)
+        .header("User-Agent", "mp3_player/0.1")
+        .call()
+        .map_err(to_io_error_ureq)?;
+    let (_, body) = response.into_parts();
+    Ok(Box::new(ReadOnlySource::new(body.into_reader())))
 }
 
 /// Rewrites `input` (interleaved, `channels` per frame) as stereo-interleaved
@@ -73,14 +106,18 @@ fn interleave_to_stereo(input: &[f32], channels: usize, out: &mut [f32]) -> usiz
     frames * 2
 }
 
-/// Opens `path` with Symphonia's MP3 probe/decoder registries and returns
+/// Opens `source` with Symphonia's MP3 probe/decoder registries and returns
 /// the format reader, decoder and audio track for it.
-/// A format reader, decoder and track id for one opened file.
+/// A format reader, decoder and track id for one opened source.
 type OpenDecoder = (Box<dyn FormatReader>, Box<dyn AudioDecoder>, u32);
 
-fn open_decoder(path: &Path) -> io::Result<OpenDecoder> {
-    let file = File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+fn open_decoder_source(source: &PlaySource) -> io::Result<OpenDecoder> {
+    let mss = match source {
+        PlaySource::File(path) => {
+            MediaSourceStream::new(Box::new(File::open(path)?), Default::default())
+        }
+        PlaySource::Url(url) => MediaSourceStream::new(open_http_reader(url)?, Default::default()),
+    };
     let mut hint = symphonia::core::formats::probe::Hint::new();
     hint.with_extension("mp3");
 
@@ -111,7 +148,7 @@ fn open_decoder(path: &Path) -> io::Result<OpenDecoder> {
     Ok((format, decoder, track_id))
 }
 
-/// A single MP3 file opened for decoding.
+/// A single MP3 source opened for decoding.
 pub struct Decoder {
     /// Native sample rate of the file in Hz.
     pub sample_rate: u32,
@@ -119,7 +156,7 @@ pub struct Decoder {
     pub channels: u16,
     /// Total duration in seconds, when the container states one.
     pub duration_secs: Option<f64>,
-    path: PathBuf,
+    source: PlaySource,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -135,7 +172,14 @@ impl Decoder {
     /// Opens `path` for decoding. Returns `Err` for missing files, files
     /// that are not MP3, and files without a usable audio track.
     pub fn open(path: &Path) -> io::Result<Decoder> {
-        let (format, decoder, track_id) = open_decoder(path)?;
+        Decoder::open_source(&PlaySource::File(path.to_path_buf()))
+    }
+
+    /// Opens `source` (a local file or an HTTP(S) stream) for decoding.
+    /// Returns `Err` for missing files, unreachable or non-MP3 sources,
+    /// and sources without a usable audio track.
+    pub fn open_source(source: &PlaySource) -> io::Result<Decoder> {
+        let (format, decoder, track_id) = open_decoder_source(source)?;
 
         let params = decoder.codec_params().clone();
         let sample_rate = params.sample_rate.unwrap_or(0);
@@ -163,8 +207,17 @@ impl Decoder {
             })
             .filter(|duration| duration.is_finite() && *duration > 0.0);
 
+        // Live streams have no known duration: a container header may
+        // still carry one (e.g. an MP3 Xing frame count), but it does
+        // not describe an open-ended stream.
+        let duration_secs = if matches!(source, PlaySource::Url(_)) {
+            None
+        } else {
+            duration_secs
+        };
+
         Ok(Decoder {
-            path: path.to_path_buf(),
+            source: source.clone(),
             sample_rate,
             channels,
             duration_secs,
@@ -200,6 +253,12 @@ impl Decoder {
     /// decoded frames until the target is reached. If the seek fails, the
     /// file is reopened and frames are discarded from the start instead.
     pub fn seek_to(&mut self, seconds: f64) -> io::Result<()> {
+        if matches!(self.source, PlaySource::Url(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek is not supported for live streams",
+            ));
+        }
         if !seconds.is_finite() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -220,7 +279,7 @@ impl Decoder {
         // Fallback when the format reader cannot seek: reopen from scratch
         // and discard frames from the beginning. The file is the same, so
         // sample rate, channels and duration carry over unchanged.
-        let (format, decoder, track_id) = open_decoder(&self.path)?;
+        let (format, decoder, track_id) = open_decoder_source(&self.source)?;
         self.format = format;
         self.decoder = decoder;
         self.track_id = track_id;
@@ -892,6 +951,76 @@ mod tests {
         }
     }
 
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        use std::io::Read as _;
+        let mut buf = [0_u8; 1];
+        let mut request = Vec::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    request.push(buf[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn serve_fixture_once() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("listener should have an address")
+            .port();
+        let bytes = std::fs::read(fixture_path()).expect("fixture should be readable");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                read_http_request(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        (format!("http://127.0.0.1:{port}/stream.mp3"), handle)
+    }
+
+    fn serve_fixture_via_redirect() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("listener should have an address")
+            .port();
+        let bytes = std::fs::read(fixture_path()).expect("fixture should be readable");
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                read_http_request(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/stream.mp3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+            }
+            if let Ok((mut stream, _)) = listener.accept() {
+                read_http_request(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+        (format!("http://127.0.0.1:{port}/start.mp3"), handle)
+    }
+
     #[test]
     fn open_nonexistierender_pfad_gibt_err() {
         let path = std::env::temp_dir()
@@ -910,6 +1039,47 @@ mod tests {
 
         let result = Decoder::open(&file.path);
 
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn open_source_url_dekodiert_mp3_stream() {
+        let (url, _server) = serve_fixture_once();
+        let mut decoder =
+            Decoder::open_source(&PlaySource::Url(url)).expect("URL-Stream sollte dekodieren");
+        assert_eq!(decoder.sample_rate, 44_100);
+        assert_eq!(decoder.duration_secs, None);
+        let mut out = vec![0.0_f32; 1024];
+        assert!(decoder.read_samples(&mut out).expect("read should succeed") > 0);
+    }
+
+    #[test]
+    fn open_source_ueber_http_redirect() {
+        // Server leitet auf /stream.mp3 um, dort liegt die Fixture.
+        let (url, _server) = serve_fixture_via_redirect();
+        let decoder =
+            Decoder::open_source(&PlaySource::Url(url)).expect("redirect sollte verfolgt werden");
+        assert_eq!(decoder.sample_rate, 44_100);
+    }
+
+    #[test]
+    fn open_source_url_seek_gibt_err() {
+        let (url, _server) = serve_fixture_once();
+        let mut decoder = Decoder::open_source(&PlaySource::Url(url)).expect("should open");
+        assert!(decoder.seek_to(1.0).is_err());
+    }
+
+    #[test]
+    fn open_source_url_verbindung_verweigert_gibt_err() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("listener should have an address")
+            .port();
+        drop(listener);
+        let result =
+            Decoder::open_source(&PlaySource::Url(format!("http://127.0.0.1:{port}/s.mp3")));
         assert!(result.is_err());
     }
 
