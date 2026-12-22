@@ -14,6 +14,7 @@ use eframe::egui;
 use eframe::egui::NumExt;
 
 use crate::app::{App, BottomView};
+use crate::theme;
 
 /// Which transport controls are usable for the current state.
 ///
@@ -154,13 +155,13 @@ fn transport_group_width(item_spacing: f32) -> f32 {
 
 /// Label above the main-volume slider, spelled out so the slider is
 /// recognisable as the master volume at a glance.
-pub const VOLUME_LABEL: &str = "Volume";
+pub const VOLUME_LABEL: &str = "Lautstärke";
 /// Font size of [`VOLUME_LABEL`]: the same 16 px as the playing
 /// track's title in the central panel.
 pub const VOLUME_LABEL_FONT_SIZE: f32 = 16.0;
-/// Bright (white) colour of [`VOLUME_LABEL`], like the track title
+/// Primary-text colour of [`VOLUME_LABEL`], like the track title
 /// stands out from the body text around it.
-pub const VOLUME_LABEL_COLOR: egui::Color32 = egui::Color32::WHITE;
+pub const VOLUME_LABEL_COLOR: egui::Color32 = theme::TEXT_PRIMARY;
 /// Height of the header row above the sliders. The volume column
 /// puts its label in a row of this height; the EQ bands reserve an
 /// empty row of the same height, so every slider starts at the same
@@ -211,7 +212,7 @@ fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
 /// Fixed, icon-only transport row (bottom of the top panel):
 /// Zurück, Play/Pause, Weiter, Shuffle, Repeat — centred, fixed
 /// button size. Shuffle and repeat belong here with the other
-/// playback controls; their active state is shown by a lighter fill.
+/// playback controls; their active state is shown by an amber fill.
 pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let enabled = enabled_for(app, state);
     let has_loaded = state.current_track.is_some() || state.current_station.is_some();
@@ -224,7 +225,11 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if ui
             .add_enabled(
                 enabled.previous,
-                egui::Button::new("⏮").min_size(TRANSPORT_BUTTON_SIZE),
+                egui::Button::new(egui::RichText::new("⏮").color(theme::TEXT_PRIMARY))
+                    .min_size(TRANSPORT_BUTTON_SIZE)
+                    .corner_radius(theme::RADIUS_MD)
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER)),
             )
             .on_hover_text("Zurück")
             .clicked()
@@ -234,7 +239,13 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if ui
             .add_enabled(
                 enabled.play_pause,
-                egui::Button::new(play_pause_icon(state.playing)).min_size(TRANSPORT_BUTTON_SIZE),
+                egui::Button::new(
+                    egui::RichText::new(play_pause_icon(state.playing)).color(theme::ACCENT_TEXT),
+                )
+                .min_size(TRANSPORT_BUTTON_SIZE)
+                .corner_radius(theme::RADIUS_MD)
+                .fill(theme::ACCENT)
+                .stroke(egui::Stroke::new(1.0, theme::ACCENT)),
             )
             .on_hover_text(if state.playing { "Pause" } else { "Play" })
             .clicked()
@@ -248,7 +259,11 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if ui
             .add_enabled(
                 enabled.next,
-                egui::Button::new("⏭").min_size(TRANSPORT_BUTTON_SIZE),
+                egui::Button::new(egui::RichText::new("⏭").color(theme::TEXT_PRIMARY))
+                    .min_size(TRANSPORT_BUTTON_SIZE)
+                    .corner_radius(theme::RADIUS_MD)
+                    .fill(theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER)),
             )
             .on_hover_text("Weiter")
             .clicked()
@@ -258,14 +273,27 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if ui
             .add_enabled(
                 enabled.shuffle,
-                egui::Button::new(shuffle_icon())
-                    .min_size(TRANSPORT_BUTTON_SIZE)
-                    .selected(state.shuffle)
-                    .fill(if state.shuffle {
-                        egui::Color32::from_rgb(80, 80, 92)
+                egui::Button::new(egui::RichText::new(shuffle_icon()).color(if state.shuffle {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_PRIMARY
+                }))
+                .min_size(TRANSPORT_BUTTON_SIZE)
+                .corner_radius(theme::RADIUS_MD)
+                .selected(state.shuffle)
+                .fill(if state.shuffle {
+                    theme::ROW_CURRENT
+                } else {
+                    theme::SURFACE
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if state.shuffle {
+                        theme::ACCENT
                     } else {
-                        egui::Color32::from_rgb(45, 45, 52)
-                    }),
+                        theme::BORDER
+                    },
+                )),
             )
             .on_hover_text(if state.shuffle {
                 "Shuffle aus"
@@ -279,14 +307,29 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if ui
             .add_enabled(
                 enabled.repeat,
-                egui::Button::new(repeat_icon(state.repeat))
-                    .min_size(TRANSPORT_BUTTON_SIZE)
-                    .selected(repeat_is_active(state.repeat))
-                    .fill(if repeat_is_active(state.repeat) {
-                        egui::Color32::from_rgb(80, 80, 92)
+                egui::Button::new(egui::RichText::new(repeat_icon(state.repeat)).color(
+                    if repeat_is_active(state.repeat) {
+                        theme::ACCENT
                     } else {
-                        egui::Color32::from_rgb(45, 45, 52)
-                    }),
+                        theme::TEXT_PRIMARY
+                    },
+                ))
+                .min_size(TRANSPORT_BUTTON_SIZE)
+                .corner_radius(theme::RADIUS_MD)
+                .selected(repeat_is_active(state.repeat))
+                .fill(if repeat_is_active(state.repeat) {
+                    theme::ROW_CURRENT
+                } else {
+                    theme::SURFACE
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if repeat_is_active(state.repeat) {
+                        theme::ACCENT
+                    } else {
+                        theme::BORDER
+                    },
+                )),
             )
             .on_hover_text(repeat_label(state.repeat))
             .clicked()
@@ -314,7 +357,11 @@ pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         ui.spacing().item_spacing.x,
     );
     ui.horizontal(|ui| {
-        ui.label(left_text);
+        ui.label(
+            egui::RichText::new(&left_text)
+                .size(theme::FONT_SUBTITLE)
+                .color(theme::TEXT_SECONDARY),
+        );
         ui.spacing_mut().slider_width = slider_width;
         let mut seek = state.position_secs;
         let response = ui.add_enabled(
@@ -330,7 +377,11 @@ pub fn show_seek(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         if response.drag_stopped() || (response.changed() && !response.dragged()) {
             app.player.seek(seek);
         }
-        ui.label(right_text);
+        ui.label(
+            egui::RichText::new(&right_text)
+                .size(theme::FONT_SUBTITLE)
+                .color(theme::TEXT_SECONDARY),
+        );
     });
 }
 
@@ -356,20 +407,17 @@ pub fn show_volume_column(
         // height, empty), so the slider starts at the same top as
         // every EQ slider. The label is centred in it and styled
         // like the playing track's title, so it reads as the master
-        // volume, not as one more EQ band.
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, VOLUME_HEADER_HEIGHT),
-            egui::Layout::top_down(egui::Align::Center),
-            |ui| {
-                ui.set_min_height(VOLUME_HEADER_HEIGHT);
-                ui.label(
-                    egui::RichText::new(VOLUME_LABEL)
-                        .strong()
-                        .size(VOLUME_LABEL_FONT_SIZE)
-                        .color(VOLUME_LABEL_COLOR),
-                );
-            },
-        );
+        // volume, not as one more EQ band. Reserve the row with
+        // `allocate_space` and paint the label into it only after the
+        // slider below: "Lautstärke" at 16 px is a few px wider than
+        // the column, so a wrapping label would take two lines and a
+        // non-wrapping one would widen the column's used rect and
+        // shift the slider — either way the tops/centre would drift
+        // from the EQ bands. `put` into the reserved rect keeps the
+        // single-line, full label without touching the layout.
+        let header_rect =
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, VOLUME_HEADER_HEIGHT));
+        ui.allocate_space(egui::vec2(width, VOLUME_HEADER_HEIGHT));
         let slider_and_volume = ui
             .allocate_ui(egui::vec2(width, slider_height), |ui| {
                 // Reserve the column width: `allocate_ui` only reserves
@@ -440,12 +488,25 @@ pub fn show_volume_column(
         // onto several lines), centred like the label above.
         let label_response = ui
             .with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.label(format!(
-                    "{} %",
-                    (volume.clamp(0.0, 1.0) * 100.0).round() as u32
-                ))
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} %",
+                        (volume.clamp(0.0, 1.0) * 100.0).round() as u32
+                    ))
+                    .color(theme::TEXT_SECONDARY),
+                )
             })
             .inner;
+        ui.put(
+            header_rect,
+            egui::Label::new(
+                egui::RichText::new(VOLUME_LABEL)
+                    .strong()
+                    .size(VOLUME_LABEL_FONT_SIZE)
+                    .color(VOLUME_LABEL_COLOR),
+            )
+            .extend(),
+        );
         (slider_response, label_response)
     })
     .inner
@@ -516,9 +577,14 @@ mod tests {
 
     #[test]
     fn volume_label_ist_ausgeschrieben_hell_und_16_px_wie_der_titel() {
-        assert_eq!(VOLUME_LABEL, "Volume");
+        assert_eq!(VOLUME_LABEL, "Lautstärke");
         assert_eq!(VOLUME_LABEL_FONT_SIZE, 16.0);
-        assert_eq!(VOLUME_LABEL_COLOR, egui::Color32::WHITE);
+        assert_eq!(VOLUME_LABEL_COLOR, theme::TEXT_PRIMARY);
+    }
+
+    #[test]
+    fn play_button_akzent_unterscheidet_sich_von_unausgewählten_button() {
+        assert_ne!(theme::ACCENT, theme::SURFACE);
     }
 
     #[test]
