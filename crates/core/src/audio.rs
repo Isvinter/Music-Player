@@ -718,6 +718,10 @@ fn run_decoder_thread(
                             let _ = reply.send(Ok(()));
                         }
                         Err(error) => {
+                            // The seek bumped the generation and cleared
+                            // the ring; resync so decoding can continue
+                            // instead of discarding every later packet.
+                            generation = shared.lock().unwrap().generation;
                             let _ = reply.send(Err(error));
                         }
                     },
@@ -968,6 +972,14 @@ impl AudioSource {
     /// thread to apply the seek; `Err` when no track is loaded or the
     /// seek fails.
     pub fn seek(&mut self, seconds: f64) -> io::Result<()> {
+        // Live streams cannot seek; reject before bumping the generation
+        // or clearing the ring, so a playing URL stream is undisturbed.
+        if self.shared.lock().unwrap().is_url {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek is not supported for live streams",
+            ));
+        }
         self.bump_generation_and_clear();
         let (reply_tx, reply_rx) = mpsc::channel();
         self.sender
@@ -1691,5 +1703,16 @@ mod tests {
         }
         assert!(source.is_playing(), "URL should become playing");
         assert!(source.seek(1.0).is_err());
+        // The rejected seek must not disturb the playing stream:
+        // decoding keeps filling the ring buffer afterwards.
+        let mut out = vec![0.0_f32; 2048];
+        assert!(
+            read_some(&mut source, &mut out) > 0,
+            "URL playback must continue after a rejected seek"
+        );
+        assert!(
+            source.is_playing(),
+            "URL stream must still be playing after a rejected seek"
+        );
     }
 }
