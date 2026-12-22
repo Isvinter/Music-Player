@@ -12,7 +12,7 @@ use core::equalizer::Equalizer;
 use core::presets::{builtin_presets, EqPreset, PresetStore};
 use eframe::egui;
 
-use crate::app::{App, STATUS_COLOR};
+use crate::app::App;
 use crate::{heading, transport};
 
 /// Height of the vertical slider area.
@@ -245,7 +245,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState)
     show_preset_management(ui, app);
 
     if let Some(status) = &app.eq_status {
-        ui.colored_label(STATUS_COLOR, status.as_str());
+        ui.colored_label(crate::theme::STATUS, status.as_str());
     }
 }
 

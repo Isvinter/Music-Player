@@ -5,17 +5,14 @@
 
 use eframe::egui;
 
-/// Font size of every panel heading.
-pub const HEADING_FONT_SIZE: f32 = 18.0;
-
-/// Renders a panel heading: bold, [`HEADING_FONT_SIZE`], followed by
+/// Renders a panel heading: bold, [`crate::theme::FONT_HEADING`], followed by
 /// a separator so it clearly belongs to the field below it.
 pub fn show(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
             .heading()
             .strong()
-            .size(HEADING_FONT_SIZE),
+            .size(crate::theme::FONT_HEADING),
     );
     ui.add_space(2.0);
     ui.separator();
@@ -23,11 +20,11 @@ pub fn show(ui: &mut egui::Ui, text: &str) {
 }
 
 #[cfg(test)]
+#[allow(clippy::assertions_on_constants)]
 mod tests {
-    use super::*;
-
     #[test]
     fn ueberschriften_sind_groesser_und_fett() {
-        assert_eq!(HEADING_FONT_SIZE, 18.0);
+        assert_eq!(crate::theme::FONT_HEADING, 20.0);
+        assert!(crate::theme::FONT_HEADING > crate::theme::FONT_BODY);
     }
 }

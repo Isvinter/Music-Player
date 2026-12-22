@@ -27,28 +27,71 @@ use crate::heading;
 use crate::playlist_panel;
 use crate::radio_panel;
 use crate::settings_panel::{self, Settings, SettingsStore};
+use crate::theme;
 use crate::transport;
 use crate::visualizer;
 
-/// Applies the dark, compact theme: dark visuals with tighter item
-/// spacing and window margins. Call once from the eframe creation
-/// callback, before the first frame.
+/// Applies the amber theme from [`crate::theme`]. Call once from the
+/// eframe creation callback, before the first frame.
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(30, 30, 34);
-    visuals.window_fill = egui::Color32::from_rgb(36, 36, 42);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(22, 22, 26);
+    visuals.panel_fill = theme::BG_PANEL;
+    visuals.window_fill = theme::BG_WINDOW;
+    visuals.extreme_bg_color = theme::BG_EXTREME;
+    visuals.text_edit_bg_color = Some(theme::FIELD);
+    visuals.faint_bg_color = theme::BG_EXTREME;
+    visuals.window_stroke = egui::Stroke::new(1.0, theme::BORDER);
+    visuals.window_corner_radius = theme::RADIUS_LG.into();
+    visuals.window_shadow = egui::Shadow::NONE;
+    visuals.popup_shadow = egui::Shadow::NONE;
+    visuals.hyperlink_color = theme::ACCENT;
+    visuals.warn_fg_color = theme::ACCENT;
+    visuals.error_fg_color = theme::DANGER;
+    visuals.disabled_alpha = 0.45;
+    visuals.weak_text_color = Some(theme::TEXT_SECONDARY);
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+
+    visuals.widgets.noninteractive.bg_fill = theme::BG_PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = theme::BG_PANEL;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme::BORDER);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, theme::TEXT_SECONDARY);
+    visuals.widgets.noninteractive.corner_radius = theme::RADIUS_MD.into();
+
+    visuals.widgets.inactive.bg_fill = theme::SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = theme::SURFACE;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, theme::BORDER);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, theme::TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = theme::RADIUS_MD.into();
+
+    visuals.widgets.hovered.bg_fill = theme::SURFACE_RAISED;
+    visuals.widgets.hovered.weak_bg_fill = theme::SURFACE_RAISED;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme::BORDER_STRONG);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme::TEXT_PRIMARY);
+    visuals.widgets.hovered.corner_radius = theme::RADIUS_MD.into();
+
+    visuals.widgets.active.bg_fill = theme::ACCENT_ACTIVE;
+    visuals.widgets.active.weak_bg_fill = theme::ACCENT_ACTIVE;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, theme::ACCENT);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, theme::ACCENT_TEXT);
+    visuals.widgets.active.corner_radius = theme::RADIUS_MD.into();
+
+    visuals.widgets.open.bg_fill = theme::FIELD;
+    visuals.widgets.open.weak_bg_fill = theme::SURFACE;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, theme::BORDER);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, theme::TEXT_PRIMARY);
+    visuals.widgets.open.corner_radius = theme::RADIUS_MD.into();
+
+    visuals.selection.bg_fill = theme::ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0, theme::ACCENT_TEXT);
+
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-        style.spacing.window_margin = egui::Margin::symmetric(8, 6);
-        style.spacing.slider_rail_height = 4.0;
+        style.spacing.item_spacing = theme::SPACING_ITEM;
+        style.spacing.window_margin = theme::SPACING_WINDOW_MARGIN;
+        style.spacing.slider_rail_height = 6.0;
     });
 }
-
-/// Neutral grey for status and message lines — no accent colour, so
-/// they fit the dark UI.
-pub const STATUS_COLOR: egui::Color32 = egui::Color32::from_rgb(175, 175, 185);
 
 /// Reserved heights of the fixed rows under the visualizer in the
 /// top panel. The visualizer gets whatever height remains, so the
@@ -470,7 +513,9 @@ impl App {
                     // The visualizer allocates the (already
                     // margin-subtracted) available size itself.
                     egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(22, 22, 26))
+                        .fill(theme::BG_EXTREME)
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(theme::RADIUS_LG)
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             visualizer::show(ui, self);
@@ -482,7 +527,7 @@ impl App {
                 ui.allocate_ui(egui::vec2(available.x, TOP_MESSAGE_HEIGHT), |ui| {
                     ui.set_min_height(TOP_MESSAGE_HEIGHT);
                     if let Some(message) = &self.last_message {
-                        ui.colored_label(STATUS_COLOR, message.as_str());
+                        ui.colored_label(theme::STATUS, message.as_str());
                     }
                 });
                 ui.add_space(TOP_GAP);
@@ -554,46 +599,90 @@ impl App {
                 .show(ui, |ui| {
                     if let Some(station) = &state.current_station {
                         heading::show(ui, "Aktueller Sender");
-                        ui.label(egui::RichText::new(&station.name).strong().size(16.0));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&station.name)
+                                    .strong()
+                                    .size(theme::FONT_TITLE)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
                         if let Some(genre) = &station.genre {
-                            ui.label(format!("Genre: {genre}"));
+                            ui.label(
+                                egui::RichText::new(format!("Genre: {genre}"))
+                                    .size(theme::FONT_SUBTITLE)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
                         }
-                        ui.label(format!(
-                            "Position: {} / --:--",
-                            transport::format_time(state.position_secs)
-                        ));
-                        ui.label(if state.connecting {
-                            "Verbinde …"
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Position: {} / --:--",
+                                transport::format_time(state.position_secs)
+                            ))
+                            .size(theme::FONT_SUBTITLE)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        if state.connecting {
+                            ui.colored_label(theme::ACCENT, "Verbinde …");
                         } else if state.reconnecting {
-                            "Verbindung wird wiederhergestellt …"
+                            ui.colored_label(
+                                theme::TEXT_SECONDARY,
+                                "Verbindung wird wiederhergestellt …",
+                            );
                         } else if state.playing {
-                            "Läuft"
+                            ui.colored_label(theme::ACCENT, "Läuft");
                         } else {
-                            "Pausiert"
-                        });
+                            ui.colored_label(theme::TEXT_SECONDARY, "Pausiert");
+                        }
                     } else {
                         heading::show(ui, "Aktueller Track");
                         match &state.current_track {
                             Some(track) => {
-                                ui.label(egui::RichText::new(&track.title).strong().size(16.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&track.title)
+                                            .strong()
+                                            .size(theme::FONT_TITLE)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
                                 if let Some(artist) = &track.artist {
-                                    ui.label(format!("Künstler: {artist}"));
+                                    ui.label(
+                                        egui::RichText::new(format!("Künstler: {artist}"))
+                                            .size(theme::FONT_SUBTITLE)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
                                 }
                                 if let Some(album) = &track.album {
-                                    ui.label(format!("Album: {album}"));
+                                    ui.label(
+                                        egui::RichText::new(format!("Album: {album}"))
+                                            .size(theme::FONT_SUBTITLE)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
                                 }
-                                ui.label(format!(
-                                    "Position: {} / {}",
-                                    transport::format_time(state.position_secs),
-                                    state.duration_secs.map_or_else(
-                                        || "--:--".to_string(),
-                                        transport::format_time
-                                    )
-                                ));
-                                ui.label(if state.playing { "Läuft" } else { "Pausiert" });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Position: {} / {}",
+                                        transport::format_time(state.position_secs),
+                                        state.duration_secs.map_or_else(
+                                            || "--:--".to_string(),
+                                            transport::format_time
+                                        )
+                                    ))
+                                    .size(theme::FONT_SUBTITLE)
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                                if state.playing {
+                                    ui.colored_label(theme::ACCENT, "Läuft");
+                                } else {
+                                    ui.colored_label(theme::TEXT_SECONDARY, "Pausiert");
+                                }
                             }
                             None => {
-                                ui.label(
+                                ui.colored_label(
+                                    theme::TEXT_MUTED,
                                     "Kein Titel läuft. Playlist unten wählen und Play drücken.",
                                 );
                             }
@@ -672,12 +761,6 @@ mod tests {
         // 170 px Panel: 8 (Abstand) + 18 (Meldung) + 4 + 28 (Seek)
         // + 4 + 36 (Steuerung) = 98 px Reserve, Rest für Visualisierung.
         assert_eq!(visualizer_height_for(170.0), 72.0);
-    }
-
-    #[test]
-    fn status_farbe_ist_neutral_grau_ohne_orange() {
-        assert_eq!(STATUS_COLOR, egui::Color32::from_rgb(175, 175, 185));
-        assert_ne!(STATUS_COLOR, egui::Color32::from_rgb(255, 180, 120));
     }
 
     #[test]
