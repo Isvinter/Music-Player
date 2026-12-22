@@ -628,6 +628,7 @@ impl PlayerOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::PlaySource;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -905,7 +906,9 @@ mod tests {
     #[test]
     fn render_mit_source_spielt_stille_durch_dsp() {
         let mut source = AudioSource::new();
-        source.play(&fixture_path()).expect("play should succeed");
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
         let source_handle = Arc::new(Mutex::new(source));
 
         let dsp = Arc::new(Mutex::new(DspState::new(44_100)));
@@ -938,7 +941,9 @@ mod tests {
     #[test]
     fn render_resample_44100_nach_48000_spielt_ohne_speed_aenderung() {
         let mut source = AudioSource::new();
-        source.play(&fixture_path()).expect("play should succeed");
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
         assert_eq!(source.sample_rate(), 44_100);
         let source_handle = Arc::new(Mutex::new(source));
 

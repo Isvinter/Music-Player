@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
@@ -36,8 +36,18 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::Time;
 
 /// Capacity of the decoder-to-output ring buffer, in stereo-interleaved
-/// `f32` samples (about 0.37 s at 44.1 kHz).
-const RING_BUFFER_CAPACITY: usize = 32_768;
+/// `f32` samples (about 3 s at 44.1 kHz).
+const RING_BUFFER_CAPACITY: usize = 262_144;
+
+/// Maximum connection attempts for one URL (initial connect or one
+/// reconnect cycle) before the stream is reported as failed.
+const MAX_URL_ATTEMPTS: u32 = 3;
+/// Backoff before the second URL attempt; doubles for each later retry
+/// (1 s, then 2 s).
+const URL_RETRY_BASE: Duration = Duration::from_secs(1);
+/// Continuous decoding for this long marks a URL connection as stable;
+/// a reconnect cycle always starts with a fresh attempt budget.
+const URL_STABLE_AFTER: Duration = Duration::from_secs(10);
 
 /// Scratch buffer for one decoded packet, in stereo-interleaved samples
 /// (2048 stereo frames, above the MP3 maximum of 1152 frames per packet).
@@ -228,6 +238,11 @@ impl Decoder {
             position_frames: 0,
             finished: false,
         })
+    }
+
+    /// Whether this decoder reads a live HTTP(S) stream rather than a file.
+    pub fn is_url(&self) -> bool {
+        matches!(self.source, PlaySource::Url(_))
     }
 
     /// Current playback position in seconds (frames delivered so far).
@@ -469,11 +484,21 @@ struct SharedState {
     sample_rate: u32,
     channels: u16,
     duration_secs: Option<f64>,
+    /// Current source is a live URL (never `finished`; failures surface
+    /// via `stream_failed` instead).
+    is_url: bool,
+    /// A URL initial connect is in progress (async, `play` already returned).
+    connecting: bool,
+    /// A URL decoder hit end-of-stream/error and is reconnecting.
+    reconnecting: bool,
+    /// URL connect/reconnect attempts were exhausted; taken by
+    /// [`AudioSource::take_stream_failed`].
+    stream_failed: bool,
 }
 
 enum Command {
     Play {
-        path: PathBuf,
+        source: PlaySource,
         reply: Sender<io::Result<()>>,
     },
     Seek {
@@ -498,6 +523,82 @@ fn reset_track_state(state: &mut SharedState) {
     state.sample_rate = 0;
     state.channels = 0;
     state.duration_secs = None;
+    state.is_url = false;
+    state.connecting = false;
+    state.reconnecting = false;
+    state.stream_failed = false;
+}
+
+/// Outcome of [`connect_url_with_retries`].
+enum ConnectOutcome {
+    Connected(Decoder),
+    /// A newer generation or a queued command superseded this connect;
+    /// the command (if any) sits in `pending_command`.
+    Aborted,
+    /// All attempts failed.
+    Exhausted,
+    /// Command channel closed; the decoder thread should exit.
+    Disconnected,
+}
+
+/// Tries to open `url` up to [`MAX_URL_ATTEMPTS`] times, waiting
+/// [`URL_RETRY_BASE`] (doubling) between attempts. Before every attempt
+/// and between attempts it yields to a newer generation or a queued
+/// command, which is parked in `pending_command` instead of decoding.
+fn connect_url_with_retries(
+    url: &str,
+    shared: &Arc<Mutex<SharedState>>,
+    generation: u64,
+    rx: &Receiver<Command>,
+    pending_command: &mut Option<Command>,
+) -> ConnectOutcome {
+    // Aborts the connect (returning from this function) when a newer
+    // generation or a queued command supersedes it.
+    macro_rules! check_abort {
+        () => {
+            if shared.lock().unwrap().generation != generation {
+                return ConnectOutcome::Aborted;
+            }
+            match rx.try_recv() {
+                Ok(command) => {
+                    *pending_command = Some(command);
+                    return ConnectOutcome::Aborted;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return ConnectOutcome::Disconnected;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        };
+    }
+    for attempt in 0..MAX_URL_ATTEMPTS {
+        check_abort!();
+        match Decoder::open_source(&PlaySource::Url(url.to_owned())) {
+            Ok(opened) => {
+                // A command may have arrived while opening; do not
+                // install a decoder the caller has already replaced.
+                check_abort!();
+                return ConnectOutcome::Connected(opened);
+            }
+            Err(_) => {
+                if attempt + 1 >= MAX_URL_ATTEMPTS {
+                    return ConnectOutcome::Exhausted;
+                }
+                let backoff = URL_RETRY_BASE.saturating_mul(1 << attempt);
+                match rx.recv_timeout(backoff) {
+                    Ok(command) => {
+                        *pending_command = Some(command);
+                        return ConnectOutcome::Aborted;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return ConnectOutcome::Disconnected;
+                    }
+                }
+            }
+        }
+    }
+    ConnectOutcome::Exhausted
 }
 
 /// Decoder thread: decodes into the ring buffer, handling commands
@@ -512,32 +613,97 @@ fn run_decoder_thread(
     let mut generation: u64 = 0;
     let mut scratch = vec![0.0_f32; PACKET_BUFFER_SAMPLES];
     let mut pending_command: Option<Command> = None;
+    // When the current URL decoder started decoding; cleared once it has
+    // survived URL_STABLE_AFTER (each reconnect starts fresh anyway).
+    let mut stable_since: Option<Instant> = None;
 
     loop {
         // Commands take priority over decoding.
         if let Some(command) = pending_command.take().or_else(|| rx.try_recv().ok()) {
             match command {
-                Command::Play { path, reply } => {
+                Command::Play { source, reply } => {
                     generation = shared.lock().unwrap().generation;
-                    match Decoder::open(&path) {
-                        Ok(opened) => {
-                            let mut state = shared.lock().unwrap();
-                            state.sample_rate = opened.sample_rate;
-                            state.channels = opened.channels;
-                            state.duration_secs = opened.duration_secs;
-                            state.decoded_frames = 0;
-                            state.playing = true;
-                            state.finished = false;
-                            decoder = Some(opened);
-                            paused = false;
-                            let _ = reply.send(Ok(()));
-                        }
-                        Err(error) => {
+                    match source {
+                        PlaySource::File(path) => match Decoder::open(&path) {
+                            Ok(opened) => {
+                                let mut state = shared.lock().unwrap();
+                                state.sample_rate = opened.sample_rate;
+                                state.channels = opened.channels;
+                                state.duration_secs = opened.duration_secs;
+                                state.decoded_frames = 0;
+                                state.playing = true;
+                                state.finished = false;
+                                state.is_url = false;
+                                state.connecting = false;
+                                state.reconnecting = false;
+                                state.stream_failed = false;
+                                decoder = Some(opened);
+                                paused = false;
+                                stable_since = None;
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                decoder = None;
+                                paused = false;
+                                stable_since = None;
+                                let mut state = shared.lock().unwrap();
+                                reset_track_state(&mut state);
+                                let _ = reply.send(Err(error));
+                            }
+                        },
+                        PlaySource::Url(url) => {
                             decoder = None;
                             paused = false;
-                            let mut state = shared.lock().unwrap();
-                            reset_track_state(&mut state);
-                            let _ = reply.send(Err(error));
+                            stable_since = None;
+                            {
+                                let mut state = shared.lock().unwrap();
+                                state.is_url = true;
+                                state.connecting = true;
+                                state.reconnecting = false;
+                                state.stream_failed = false;
+                                state.decoded_frames = 0;
+                                state.sample_rate = 0;
+                                state.channels = 0;
+                                state.duration_secs = None;
+                                state.playing = false;
+                                state.finished = false;
+                            }
+                            // Acceptance only: connecting happens below,
+                            // asynchronously from the caller's view.
+                            let _ = reply.send(Ok(()));
+                            match connect_url_with_retries(
+                                &url,
+                                &shared,
+                                generation,
+                                &rx,
+                                &mut pending_command,
+                            ) {
+                                ConnectOutcome::Connected(opened) => {
+                                    let mut state = shared.lock().unwrap();
+                                    state.sample_rate = opened.sample_rate;
+                                    state.channels = opened.channels;
+                                    state.duration_secs = opened.duration_secs;
+                                    state.decoded_frames = 0;
+                                    state.playing = true;
+                                    state.finished = false;
+                                    state.connecting = false;
+                                    state.reconnecting = false;
+                                    decoder = Some(opened);
+                                    paused = false;
+                                    stable_since = Some(Instant::now());
+                                }
+                                ConnectOutcome::Aborted => {
+                                    shared.lock().unwrap().connecting = false;
+                                }
+                                ConnectOutcome::Exhausted => {
+                                    let mut state = shared.lock().unwrap();
+                                    state.stream_failed = true;
+                                    state.connecting = false;
+                                    state.playing = false;
+                                    decoder = None;
+                                }
+                                ConnectOutcome::Disconnected => return,
+                            }
                         }
                     }
                 }
@@ -600,16 +766,73 @@ fn run_decoder_thread(
             decoder.read_samples(&mut scratch)
         };
         match read {
-            Ok(0) => {
-                // End of stream: stop decoding, keep buffered samples
-                // available to the consumer. `is_playing` goes false, but
-                // `is_finished` only turns true once the ring is drained.
-                let mut state = shared.lock().unwrap();
-                state.playing = false;
-                state.finished = true;
-                decoder = None;
+            Ok(0) | Err(_) => {
+                // URLs: drop is a disconnect, not end of track — never
+                // set `finished`, keep ring buffer and decoded_frames,
+                // and try the same URL again.
+                let url = match decoder.as_ref() {
+                    Some(d) if d.is_url() => match &d.source {
+                        PlaySource::Url(url) => Some(url.clone()),
+                        PlaySource::File(_) => None,
+                    },
+                    _ => None,
+                };
+                if let Some(url) = url {
+                    decoder = None;
+                    stable_since = None;
+                    {
+                        let mut state = shared.lock().unwrap();
+                        state.reconnecting = true;
+                        state.playing = false;
+                    }
+                    match connect_url_with_retries(
+                        &url,
+                        &shared,
+                        generation,
+                        &rx,
+                        &mut pending_command,
+                    ) {
+                        ConnectOutcome::Connected(opened) => {
+                            let mut state = shared.lock().unwrap();
+                            state.sample_rate = opened.sample_rate;
+                            state.channels = opened.channels;
+                            state.duration_secs = opened.duration_secs;
+                            state.playing = true;
+                            state.finished = false;
+                            state.reconnecting = false;
+                            state.connecting = false;
+                            decoder = Some(opened);
+                            paused = false;
+                            stable_since = Some(Instant::now());
+                        }
+                        ConnectOutcome::Aborted => {
+                            shared.lock().unwrap().reconnecting = false;
+                        }
+                        ConnectOutcome::Exhausted => {
+                            let mut state = shared.lock().unwrap();
+                            state.stream_failed = true;
+                            state.reconnecting = false;
+                            state.playing = false;
+                            decoder = None;
+                        }
+                        ConnectOutcome::Disconnected => return,
+                    }
+                } else {
+                    // End of stream / unrecoverable error for a file:
+                    // keep buffered samples; `is_finished` turns true
+                    // once the ring is drained.
+                    let mut state = shared.lock().unwrap();
+                    state.playing = false;
+                    state.finished = true;
+                    decoder = None;
+                }
             }
             Ok(written) => {
+                if let Some(since) = stable_since {
+                    if since.elapsed() >= URL_STABLE_AFTER {
+                        stable_since = None;
+                    }
+                }
                 // Push only while the generation is unchanged, under the
                 // shared lock so a concurrent play/seek cannot clear the
                 // buffer between the check and the push.
@@ -652,14 +875,6 @@ fn run_decoder_thread(
                     }
                 }
             }
-            Err(_) => {
-                // Unrecoverable decode error: end this track quietly
-                // rather than spinning on a broken stream.
-                let mut state = shared.lock().unwrap();
-                state.playing = false;
-                state.finished = true;
-                decoder = None;
-            }
         }
     }
 }
@@ -691,6 +906,10 @@ impl AudioSource {
             sample_rate: 0,
             channels: 0,
             duration_secs: None,
+            is_url: false,
+            connecting: false,
+            reconnecting: false,
+            stream_failed: false,
         }));
         let (sender, rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
@@ -706,10 +925,14 @@ impl AudioSource {
         }
     }
 
-    /// Opens `path` and starts decoding it, replacing any current track.
-    /// Waits until the decoder thread has opened the file, so `Err`
-    /// means the file could not be opened or decoded.
-    pub fn play(&mut self, path: &Path) -> io::Result<()> {
+    /// Starts decoding `source`, replacing any current track. For a
+    /// file this waits until the decoder thread has opened it, so `Err`
+    /// means the file could not be opened or decoded. For a URL the
+    /// connection is attempted asynchronously in the decoder thread:
+    /// `Ok(())` only means the request was accepted (see
+    /// [`AudioSource::is_connecting`] and
+    /// [`AudioSource::take_stream_failed`]).
+    pub fn play(&mut self, source: &PlaySource) -> io::Result<()> {
         self.bump_generation_and_clear();
         self.paused.store(false, Ordering::SeqCst);
         let (reply_tx, reply_rx) = mpsc::channel();
@@ -717,7 +940,7 @@ impl AudioSource {
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?
             .send(Command::Play {
-                path: path.to_path_buf(),
+                source: source.clone(),
                 reply: reply_tx,
             })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "decoder thread gone"))?;
@@ -818,6 +1041,26 @@ impl AudioSource {
         self.shared.lock().unwrap().playing
     }
 
+    /// Whether a URL initial connect is in progress (accepted by
+    /// `play`, not yet playing or failed).
+    pub fn is_connecting(&self) -> bool {
+        self.shared.lock().unwrap().connecting
+    }
+
+    /// Whether a URL decoder dropped and is reconnecting to the same URL.
+    pub fn is_reconnecting(&self) -> bool {
+        self.shared.lock().unwrap().reconnecting
+    }
+
+    /// Whether URL connect/reconnect attempts were exhausted. Consumes
+    /// the flag: a `true` result is reported exactly once.
+    pub fn take_stream_failed(&self) -> bool {
+        let mut state = self.shared.lock().unwrap();
+        let failed = state.stream_failed;
+        state.stream_failed = false;
+        failed
+    }
+
     /// Whether the decoder has reached the end of the stream (or an
     /// unrecoverable decode error), regardless of whether buffered
     /// samples still remain in the ring buffer. `false` when no track
@@ -832,7 +1075,7 @@ impl AudioSource {
             return false;
         }
         let state = self.shared.lock().unwrap();
-        state.finished && state.sample_rate != 0
+        !state.is_url && state.finished && state.sample_rate != 0
     }
 
     /// Whether the current track has fully played out: the decoder
@@ -1021,6 +1264,38 @@ mod tests {
         (format!("http://127.0.0.1:{port}/start.mp3"), handle)
     }
 
+    fn closed_port() -> u16 {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("listener should have an address")
+            .port();
+        drop(listener);
+        port
+    }
+
+    fn serve_404() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test listener should bind");
+        let port = listener
+            .local_addr()
+            .expect("listener should have an address")
+            .port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    read_http_request(&mut stream);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}/missing.mp3"), handle)
+    }
+
     #[test]
     fn open_nonexistierender_pfad_gibt_err() {
         let path = std::env::temp_dir()
@@ -1201,7 +1476,7 @@ mod tests {
             .join("mp3_player_audio_test_missing")
             .join("Gone.mp3");
 
-        let result = source.play(&path);
+        let result = source.play(&PlaySource::File(path.clone()));
 
         assert!(result.is_err());
         assert!(!source.is_playing());
@@ -1218,7 +1493,9 @@ mod tests {
     #[test]
     fn audio_source_spielt_pausiert_fortsetzt_seekt_und_stoppt() {
         let mut source = AudioSource::new();
-        source.play(&fixture_path()).expect("play should succeed");
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
         assert!(source.is_playing());
         assert_eq!(source.sample_rate(), 44_100);
         assert_eq!(source.channels(), 2);
@@ -1248,7 +1525,9 @@ mod tests {
         let start = Instant::now();
         {
             let mut source = AudioSource::new();
-            source.play(&fixture_path()).expect("play should succeed");
+            source
+                .play(&PlaySource::File(fixture_path()))
+                .expect("play should succeed");
             // Let the decoder fill the ring buffer without any consumer
             // draining it, so Drop must close a full, actively decoding
             // thread rather than an idle one.
@@ -1270,7 +1549,9 @@ mod tests {
             "no track loaded yet: decoder has not finished"
         );
 
-        source.play(&fixture_path()).expect("play should succeed");
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
         // Nothing has been consumed, so the ring holds samples: not
         // finished, even once the decoder has reached the end of the
         // stream.
@@ -1308,7 +1589,9 @@ mod tests {
     #[test]
     fn audio_source_decoder_finished_wird_vor_entleerung_des_ringpuffers_true() {
         let mut source = AudioSource::new();
-        source.play(&fixture_path()).expect("play should succeed");
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
 
         // Poll without consuming more than a small chunk per round: the
         // decoder fills the ring faster than the test drains it, so the
@@ -1329,5 +1612,84 @@ mod tests {
             !source.is_finished(),
             "ring still holds the buffered tail when the decoder finishes"
         );
+    }
+
+    #[test]
+    fn audio_source_url_verbindung_verweigert_meldet_stream_failed() {
+        let mut source = AudioSource::new();
+        let url = format!("http://127.0.0.1:{}/s.mp3", closed_port());
+        let result = source.play(&PlaySource::Url(url));
+        assert!(result.is_ok(), "URL-play meldet nur Annahme des Auftrags");
+        assert!(!source.is_finished());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut saw_failed = false;
+        while Instant::now() < deadline {
+            if source.take_stream_failed() {
+                saw_failed = true;
+                break;
+            }
+            assert!(!source.is_finished(), "URL-Fehler darf nie finished sein");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_failed, "expected stream_failed after retries");
+        assert!(!source.is_playing());
+    }
+
+    #[test]
+    fn audio_source_url_404_wird_nach_wiederholungen_als_fehler_gemeldet() {
+        let (url, _server) = serve_404();
+        let mut source = AudioSource::new();
+        assert!(source.play(&PlaySource::Url(url)).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut saw_failed = false;
+        while Instant::now() < deadline {
+            if source.take_stream_failed() {
+                saw_failed = true;
+                break;
+            }
+            assert!(!source.is_finished(), "404 darf nie finished sein");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_failed, "expected stream_failed after 404 retries");
+        assert!(!source.is_playing());
+    }
+
+    #[test]
+    fn audio_source_url_abruch_mitten_im_strom_versucht_wiederholung() {
+        // serve_fixture_once liefert die Fixture und schließt dann.
+        let (url, _server) = serve_fixture_once();
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        let mut out = vec![0.0_f32; 2048];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut saw_reconnect_or_failure = false;
+        while Instant::now() < deadline {
+            assert!(!source.is_finished());
+            if source.is_reconnecting() || source.take_stream_failed() {
+                saw_reconnect_or_failure = true;
+                break;
+            }
+            if source.read_samples(&mut out) == 0 && !source.is_playing() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            saw_reconnect_or_failure,
+            "Abbruch muss Wiederholung auslösen, nicht finished"
+        );
+    }
+
+    #[test]
+    fn audio_source_url_seek_gibt_err() {
+        let (url, _server) = serve_fixture_once();
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !source.is_playing() && Instant::now() < deadline {
+            assert!(!source.is_finished());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(source.is_playing(), "URL should become playing");
+        assert!(source.seek(1.0).is_err());
     }
 }

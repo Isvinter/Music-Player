@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use uuid::Uuid;
 
-use crate::audio::AudioSource;
+use crate::audio::{AudioSource, PlaySource};
 use crate::equalizer::Equalizer;
 use crate::output::PlayerOutput;
 use crate::playlist::Playlist;
@@ -99,7 +99,10 @@ impl OutputEngine {
 
 impl PlaybackEngine for OutputEngine {
     fn play(&mut self, path: &Path) -> io::Result<()> {
-        self.lock_source().play(path)
+        // Trait signature changes to &PlaySource in Task 4; until then
+        // delegate with a file source.
+        self.lock_source()
+            .play(&PlaySource::File(path.to_path_buf()))
     }
 
     fn pause(&mut self) {
