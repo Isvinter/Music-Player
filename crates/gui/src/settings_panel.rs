@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::App;
 use crate::heading;
+use crate::theme;
 
 /// The visualizer bar counts offered in the settings panel.
 pub const VISUALIZER_BAR_CHOICES: [usize; 3] = [16, 32, 64];
@@ -164,18 +165,45 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.tmp", path.display()))
 }
 
+/// A selectable settings button: amber fill with dark text when
+/// selected, surface fill with primary text otherwise.
+fn selection_button(selected: bool, text: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::selectable(
+        selected,
+        egui::RichText::new(text.into()).color(if selected {
+            theme::ACCENT_TEXT
+        } else {
+            theme::TEXT_PRIMARY
+        }),
+    )
+    .min_size(egui::vec2(0.0, theme::BUTTON_HEIGHT))
+    .corner_radius(theme::RADIUS_MD)
+    .fill(if selected {
+        theme::ACCENT
+    } else {
+        theme::SURFACE
+    })
+}
+
 /// Renders the settings panel for `app` using the snapshot `state`
 /// (already fetched once via `Player::state()` for this frame). Every
 /// change is persisted immediately via [`crate::app::App::persist_settings`].
 pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState) {
     heading::show(ui, "Einstellungen");
 
-    ui.label("Visualisierung");
+    ui.label(
+        egui::RichText::new("Visualisierung")
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    );
     ui.horizontal(|ui| {
         ui.label("Balken:");
         for bars in VISUALIZER_BAR_CHOICES {
             if ui
-                .selectable_label(app.visualizer_bars == bars, bars.to_string())
+                .add(selection_button(
+                    app.visualizer_bars == bars,
+                    bars.to_string(),
+                ))
                 .clicked()
                 && app.visualizer_bars != bars
             {
@@ -187,7 +215,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState)
     ui.horizontal(|ui| {
         ui.label("Stil:");
         if ui
-            .selectable_label(!app.visualizer_gradient, "flach")
+            .add(selection_button(
+                !app.visualizer_gradient,
+                "flach".to_owned(),
+            ))
             .clicked()
             && app.visualizer_gradient
         {
@@ -195,7 +226,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState)
             app.persist_settings();
         }
         if ui
-            .selectable_label(app.visualizer_gradient, "Verlauf")
+            .add(selection_button(
+                app.visualizer_gradient,
+                "Verlauf".to_owned(),
+            ))
             .clicked()
             && !app.visualizer_gradient
         {
@@ -212,18 +246,24 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerState)
         app.persist_settings();
     }
     if app.remember_volume {
-        ui.label(format!(
-            "Aktuelle Lautstärke: {} %",
-            (state.volume.clamp(0.0, 1.0) * 100.0).round() as u32
-        ));
+        ui.label(
+            egui::RichText::new(format!(
+                "Aktuelle Lautstärke: {} %",
+                (state.volume.clamp(0.0, 1.0) * 100.0).round() as u32
+            ))
+            .color(theme::TEXT_SECONDARY),
+        );
     }
 
     ui.add_space(6.0);
-    ui.label(if app.has_output_device {
-        "Audioausgabe: verfügbar"
-    } else {
-        "Audioausgabe: kein Gerät (Geräte-Engine ersetzt durch Null-Engine)"
-    });
+    ui.label(
+        egui::RichText::new(if app.has_output_device {
+            "Audioausgabe: verfügbar"
+        } else {
+            "Audioausgabe: kein Gerät (Geräte-Engine ersetzt durch Null-Engine)"
+        })
+        .color(theme::TEXT_SECONDARY),
+    );
 
     if let Some(status) = &app.settings_status {
         ui.colored_label(crate::theme::STATUS, status.as_str());

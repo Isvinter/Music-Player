@@ -21,7 +21,7 @@ use eframe::egui;
 use crate::app::App;
 
 /// Single colour used for every bar when the visualizer is flat.
-pub const FLAT_COLOR: egui::Color32 = egui::Color32::from_rgb(80, 170, 255);
+pub const FLAT_COLOR: egui::Color32 = crate::theme::ACCENT;
 
 /// Gradient stops (value, RGB), interpolated linearly in value between
 /// stops: blue at silence, through teal and yellow, to red at full
@@ -241,6 +241,11 @@ mod tests {
         // Jeder Bin gehoert zu mindestens einem Balk, das Maximum
         // des Spektrums taucht also irgendwo auf.
         assert_eq!(bars.iter().copied().fold(0.0, f32::max), 0.9);
+    }
+
+    #[test]
+    fn flache_farbe_ist_der_akzent() {
+        assert_eq!(FLAT_COLOR, crate::theme::ACCENT);
     }
 
     #[test]

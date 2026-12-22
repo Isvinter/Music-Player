@@ -13,6 +13,7 @@ use core::presets::{builtin_presets, EqPreset, PresetStore};
 use eframe::egui;
 
 use crate::app::App;
+use crate::theme;
 use crate::{heading, transport};
 
 /// Height of the vertical slider area.
@@ -348,8 +349,14 @@ fn show_eq_band(ui: &mut egui::Ui, app: &mut App, band: usize, band_width: f32) 
             // A manual tweak no longer matches the selected preset.
             app.selected_preset = None;
         }
-        ui.label(format!("{gain:+.0}"));
-        ui.label(format_freq(freq));
+        ui.label(
+            egui::RichText::new(format!("{gain:+.0}")).color(if gain != 0.0 {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            }),
+        );
+        ui.label(egui::RichText::new(format_freq(freq)).color(theme::TEXT_SECONDARY));
         response
     })
     .inner
@@ -376,7 +383,12 @@ fn show_sliders(ui: &mut egui::Ui, app: &mut App, state: &core::player::PlayerSt
 }
 
 fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
-    ui.label("Eigenes Preset");
+    ui.label(
+        egui::RichText::new("Eigenes Preset")
+            .strong()
+            .size(theme::FONT_SUBTITLE)
+            .color(theme::TEXT_PRIMARY),
+    );
     ui.horizontal(|ui| {
         ui.label("Name:");
         ui.text_edit_singleline(&mut app.new_preset_name);
