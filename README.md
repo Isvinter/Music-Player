@@ -16,6 +16,9 @@ dem UI-Thread.
 - Playlists: anlegen, umbenennen, löschen, Umordnen per Ziehen, Titel
   entfernen, Doppeltipp startet die Wiedergabe; fehlende Dateien bleiben
   als „Datei fehlt“ stehen und werden übersprungen
+- Internet-Radio: manuell eingetragene MP3-Streams, eigene Senderliste
+  mit Name/URL/Genre, Persistenz in `radios.json`, Wiederverbindung
+  bei Abruch
 - Metadaten aus ID3-Tags (Titel, Künstler, Album, Dauer), Fallback auf
   das Dateinamen-Parsing (`Künstler - Titel.mp3`)
 - Equalizer mit 10 Bändern (31 Hz bis 16 kHz, jeweils −12 bis +12 dB),
@@ -68,8 +71,9 @@ gespeichert (`dirs::data_dir()/mp3_player/`; auf Linux üblicherweise
   beim Hinzufügen zwischengespeicherten Metadaten
 - `settings.json` — Visualisierungs-Optionen, Lautstärke merken,
   Equalizer-Standard und eigene EQ-Presets
+- `radios.json` — Radiosenderliste mit Name, URL und Genre
 
-Beide Dateien werden atomar geschrieben (Temporärdatei + Umbenennen);
+Alle Dateien werden atomar geschrieben (Temporärdatei + Umbenennen);
 eine fehlende Datei ergibt den leeren Standardzustand, eine defekte
 JSON lässt die App mit leeren Playlists / Standard-Einstellungen
 starten. Die MP3-Rohdateien werden nie verändert.
@@ -91,6 +95,7 @@ docs/superpowers/          # Spec und Implementierungsplan
 - Cover-Art
 - Formate außer MP3
 - Gapless, Crossfade, Wiedergabegeschwindigkeit
-- Internet-Streaming, Online-Dienste
+- Internet-Radio: nur MP3, keine Verzeichnisse/Suche, keine HLS/AAC/OGG,
+  keine Now-Playing-Anzeige
 - Mobile Implementierung (nur portierbare Architektur)
 - Themes / helle Ansicht
