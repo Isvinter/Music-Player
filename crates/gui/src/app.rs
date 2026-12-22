@@ -67,7 +67,9 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = theme::SURFACE_RAISED;
     visuals.widgets.hovered.weak_bg_fill = theme::SURFACE_RAISED;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme::BORDER_STRONG);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme::TEXT_PRIMARY);
+    // Brighter amber foreground on hover so hovered slider handles
+    // and button text stand out against the raised surface.
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, theme::ACCENT_HOVER);
     visuals.widgets.hovered.corner_radius = theme::RADIUS_MD.into();
 
     visuals.widgets.active.bg_fill = theme::ACCENT_ACTIVE;
@@ -90,6 +92,10 @@ pub fn apply_theme(ctx: &egui::Context) {
         style.spacing.item_spacing = theme::SPACING_ITEM;
         style.spacing.window_margin = theme::SPACING_WINDOW_MARGIN;
         style.spacing.slider_rail_height = 6.0;
+        style.text_styles.insert(
+            egui::TextStyle::Body,
+            egui::FontId::proportional(theme::FONT_BODY),
+        );
     });
 }
 
