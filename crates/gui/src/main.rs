@@ -4,6 +4,7 @@ mod heading;
 mod playlist_panel;
 mod radio_panel;
 mod settings_panel;
+mod theme;
 mod transport;
 mod visualizer;
 
