@@ -17,7 +17,6 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use uuid::Uuid;
@@ -27,6 +26,7 @@ use crate::equalizer::Equalizer;
 use crate::output::PlayerOutput;
 use crate::playlist::Playlist;
 use crate::queue::{Queue, Repeat};
+use crate::radio::RadioStation;
 use crate::track::Track;
 
 /// The audio chain the [`Player`] facade drives.
@@ -35,8 +35,9 @@ use crate::track::Track;
 /// tests. `play`/`seek` return `io::Result` so failures (missing file,
 /// undecodable data) can be reported as messages instead of panicking.
 pub trait PlaybackEngine {
-    /// Starts `path`, replacing any current track.
-    fn play(&mut self, path: &Path) -> io::Result<()>;
+    /// Starts `source` (a file or a radio stream URL), replacing any
+    /// current track.
+    fn play(&mut self, source: &PlaySource) -> io::Result<()>;
     /// Pauses playback; no-op without a loaded track.
     fn pause(&mut self);
     /// Resumes a paused track; no-op without a loaded track.
@@ -65,6 +66,19 @@ pub trait PlaybackEngine {
     fn set_volume(&mut self, volume: f32);
     /// Replaces the equalizer.
     fn set_eq(&mut self, eq: &Equalizer);
+    /// Whether a URL initial connect is in progress.
+    fn is_connecting(&self) -> bool {
+        false
+    }
+    /// Whether a URL decoder dropped and is reconnecting to the same URL.
+    fn is_reconnecting(&self) -> bool {
+        false
+    }
+    /// Whether URL connect/reconnect attempts were exhausted. Consumes
+    /// the flag: a `true` result is reported exactly once.
+    fn take_stream_failed(&self) -> bool {
+        false
+    }
     /// Latest FFT spectrum, or an empty vector when the engine has none
     /// (e.g. a mock). Real engines return [`PlayerOutput::spectrum_snapshot`].
     fn spectrum_snapshot(&self) -> Vec<f32> {
@@ -98,11 +112,8 @@ impl OutputEngine {
 }
 
 impl PlaybackEngine for OutputEngine {
-    fn play(&mut self, path: &Path) -> io::Result<()> {
-        // Trait signature changes to &PlaySource in Task 4; until then
-        // delegate with a file source.
-        self.lock_source()
-            .play(&PlaySource::File(path.to_path_buf()))
+    fn play(&mut self, source: &PlaySource) -> io::Result<()> {
+        self.lock_source().play(source)
     }
 
     fn pause(&mut self) {
@@ -141,6 +152,18 @@ impl PlaybackEngine for OutputEngine {
         self.lock_source().is_decoder_finished()
     }
 
+    fn is_connecting(&self) -> bool {
+        self.lock_source().is_connecting()
+    }
+
+    fn is_reconnecting(&self) -> bool {
+        self.lock_source().is_reconnecting()
+    }
+
+    fn take_stream_failed(&self) -> bool {
+        self.lock_source().take_stream_failed()
+    }
+
     fn set_volume(&mut self, volume: f32) {
         self.output.set_volume(volume);
     }
@@ -163,6 +186,14 @@ impl PlaybackEngine for OutputEngine {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
     pub current_track: Option<Track>,
+    /// Radio station currently playing, when in radio mode (no queue).
+    pub current_station: Option<RadioStation>,
+    /// Whether radio mode is active (`current_station.is_some()`).
+    pub is_radio: bool,
+    /// A URL initial connect is in progress (radio mode only).
+    pub connecting: bool,
+    /// A URL decoder dropped and is reconnecting (radio mode only).
+    pub reconnecting: bool,
     pub position_secs: f64,
     pub duration_secs: Option<f64>,
     pub playing: bool,
@@ -188,6 +219,13 @@ pub struct Player {
     tracks: Vec<Track>,
     /// Track the engine is currently loaded with, if any.
     current_track: Option<Track>,
+    /// Radio station the engine is currently loaded with, if any.
+    current_station: Option<RadioStation>,
+    /// Snapshot of the station list the radio mode navigates through,
+    /// taken at `play_station` time.
+    station_snapshot: Vec<RadioStation>,
+    /// Position of `current_station` within `station_snapshot`.
+    station_position: usize,
     shuffle: bool,
     repeat: Repeat,
     volume: f32,
@@ -203,6 +241,9 @@ impl Player {
             queue: Queue::new(),
             tracks: Vec::new(),
             current_track: None,
+            current_station: None,
+            station_snapshot: Vec::new(),
+            station_position: 0,
             shuffle: false,
             repeat: Repeat::Off,
             volume: 1.0,
@@ -236,11 +277,34 @@ impl Player {
         self.start_from_queue(playlist, queue);
     }
 
+    /// Starts playback of `station` in radio mode: no queue, navigation
+    /// follows the order of `stations` (snapshotted now). An engine
+    /// error clears the station and becomes a message; a URL that only
+    /// fails asynchronously is reported by [`Player::state`] via
+    /// [`PlaybackEngine::take_stream_failed`].
+    pub fn play_station(&mut self, station: &RadioStation, stations: &[RadioStation]) {
+        self.station_snapshot = stations.to_vec();
+        self.station_position = stations
+            .iter()
+            .position(|candidate| candidate.id == station.id)
+            .unwrap_or(0);
+        self.current_track = None;
+        self.queue = Queue::new();
+        self.current_station = Some(station.clone());
+        if let Err(error) = self.engine.play(&PlaySource::Url(station.url.clone())) {
+            self.current_station = None;
+            self.message = Some(format!("Could not play station {}: {error}", station.name));
+        }
+    }
+
     fn start_from_queue(&mut self, playlist: &Playlist, mut queue: Queue) {
         queue.repeat = self.repeat;
         self.queue = queue;
         self.tracks = playlist.tracks.clone();
         self.current_track = None;
+        self.current_station = None;
+        self.station_snapshot.clear();
+        self.station_position = 0;
         if self.queue.is_empty() {
             self.engine.stop();
             self.message = Some("Playlist is empty".to_string());
@@ -284,7 +348,20 @@ impl Player {
 
     /// Manual advance: moves to the next track even under
     /// [`Repeat::One`]; stops at the end unless [`Repeat::All`] wraps.
+    /// In radio mode moves to the next station in list order (shuffle
+    /// and repeat do not apply) and stops at the end of the list.
     pub fn next(&mut self) {
+        if self.current_station.is_some() {
+            if self.station_position + 1 < self.station_snapshot.len() {
+                let snapshot = self.station_snapshot.clone();
+                let next_station = snapshot[self.station_position + 1].clone();
+                self.play_station(&next_station, &snapshot);
+            } else {
+                self.stop_current();
+                self.current_station = None;
+            }
+            return;
+        }
         if self.current_track.is_none() || self.queue.is_empty() {
             return;
         }
@@ -298,7 +375,22 @@ impl Player {
 
     /// 3-second rule: more than 3 s into the track restarts it, otherwise
     /// moves to the previous track (first track restarts at position 0).
+    /// In radio mode moves to the previous station in list order (no
+    /// 3-second rule); at the first station restarts that station.
     pub fn previous(&mut self) {
+        if let Some(current) = self.current_station.clone() {
+            let snapshot = self.station_snapshot.clone();
+            let target = if self.station_position > 0 {
+                snapshot
+                    .get(self.station_position - 1)
+                    .cloned()
+                    .unwrap_or_else(|| current.clone())
+            } else {
+                current
+            };
+            self.play_station(&target, &snapshot);
+            return;
+        }
         let Some(current) = self.current_track.clone() else {
             return;
         };
@@ -315,7 +407,7 @@ impl Player {
                 return;
             }
             let path = current.path.clone();
-            match self.engine.play(&path) {
+            match self.engine.play(&PlaySource::File(path)) {
                 Ok(()) => {
                     self.current_track = Some(current);
                     self.message = None;
@@ -382,8 +474,20 @@ impl Player {
     /// input event. `message` is consumed by the first call that
     /// reports it.
     pub fn state(&mut self) -> PlayerState {
+        // A radio stream that exhausted its connect/reconnect attempts
+        // is reported once and clears the station; file playback has no
+        // current station, so the `current_track` guard keeps the
+        // engine's flag from touching it.
+        if self.engine.take_stream_failed() && self.current_track.is_none() {
+            if let Some(station) = self.current_station.take() {
+                self.engine.stop();
+                self.message = Some(format!("Could not reach station {}", station.name));
+            }
+        }
         let advanced = self.advance_if_finished();
         let current_track = self.current_track.clone();
+        let current_station = self.current_station.clone();
+        let is_radio = current_station.is_some();
         let has_track = current_track.is_some();
         let playing = has_track && self.engine.is_playing();
         // Only when no advance happened in this call can the current
@@ -394,6 +498,10 @@ impl Player {
         let draining = !advanced && has_track && !playing && self.engine.is_decoder_finished();
         PlayerState {
             current_track,
+            current_station,
+            is_radio,
+            connecting: is_radio && self.engine.is_connecting(),
+            reconnecting: is_radio && self.engine.is_reconnecting(),
             position_secs: if has_track {
                 self.engine.position()
             } else {
@@ -418,7 +526,10 @@ impl Player {
     /// Repeat::All (wrap); `None` means the queue ended. Returns
     /// whether an advance (start or stop) happened in this call.
     fn advance_if_finished(&mut self) -> bool {
-        if self.current_track.is_none() || !self.engine.is_finished() {
+        if self.current_station.is_some()
+            || self.current_track.is_none()
+            || !self.engine.is_finished()
+        {
             return false;
         }
         let Some(id) = self.queue.next(true) else {
@@ -460,7 +571,7 @@ impl Player {
             if missing.contains(&id) || !track.path.exists() {
                 skipped.push(track.title.clone());
             } else {
-                match self.engine.play(&track.path) {
+                match self.engine.play(&PlaySource::File(track.path.clone())) {
                     Ok(()) => {
                         self.current_track = Some(track);
                         self.report_skipped(skipped);
@@ -543,12 +654,24 @@ mod tests {
         Track::from_path_fallback(path)
     }
 
+    fn file_sources(paths: Vec<PathBuf>) -> Vec<PlaySource> {
+        paths.into_iter().map(PlaySource::File).collect()
+    }
+
+    fn station(name: &str, url: &str) -> RadioStation {
+        RadioStation::new(name.to_owned(), url.to_owned(), None)
+    }
+
     /// Shared mock state, inspected by tests through the handle they keep.
     #[derive(Debug)]
     struct MockInner {
-        played: Vec<PathBuf>,
-        attempts: Vec<PathBuf>,
+        played: Vec<PlaySource>,
+        attempts: Vec<PlaySource>,
         fail_paths: HashSet<PathBuf>,
+        fail_urls: HashSet<String>,
+        connecting: bool,
+        reconnecting: bool,
+        stream_failed: bool,
         playing: bool,
         loaded: bool,
         /// Decoder reached end of stream, ring may still hold samples.
@@ -570,6 +693,10 @@ mod tests {
                 played: Vec::new(),
                 attempts: Vec::new(),
                 fail_paths: HashSet::new(),
+                fail_urls: HashSet::new(),
+                connecting: false,
+                reconnecting: false,
+                stream_failed: false,
                 playing: false,
                 loaded: false,
                 decoder_finished: false,
@@ -619,24 +746,47 @@ mod tests {
     }
 
     impl super::PlaybackEngine for MockEngine {
-        fn play(&mut self, path: &Path) -> io::Result<()> {
+        fn play(&mut self, source: &PlaySource) -> io::Result<()> {
             let mut inner = lock(&self.state);
-            inner.attempts.push(path.to_path_buf());
-            if inner.fail_paths.contains(path) {
-                inner.playing = false;
-                inner.loaded = false;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "mock engine cannot play this file",
-                ));
+            inner.attempts.push(source.clone());
+            match source {
+                PlaySource::File(path) => {
+                    if inner.fail_paths.contains(path) {
+                        inner.playing = false;
+                        inner.loaded = false;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "mock engine cannot play this file",
+                        ));
+                    }
+                }
+                PlaySource::Url(url) => {
+                    // URL connect is asynchronous in the real engine:
+                    // `play` accepts the request and the failure surfaces
+                    // later via `take_stream_failed`.
+                    if inner.fail_urls.contains(url) {
+                        inner.played.push(source.clone());
+                        inner.playing = true;
+                        inner.loaded = true;
+                        inner.decoder_finished = false;
+                        inner.finished = false;
+                        inner.paused = false;
+                        inner.position = 0.0;
+                        inner.stream_failed = true;
+                        return Ok(());
+                    }
+                }
             }
-            inner.played.push(path.to_path_buf());
+            inner.played.push(source.clone());
             inner.playing = true;
             inner.loaded = true;
             inner.decoder_finished = false;
             inner.finished = false;
             inner.paused = false;
             inner.position = 0.0;
+            inner.connecting = false;
+            inner.reconnecting = false;
+            inner.stream_failed = false;
             Ok(())
         }
 
@@ -664,6 +814,9 @@ mod tests {
             inner.finished = false;
             inner.paused = false;
             inner.position = 0.0;
+            inner.connecting = false;
+            inner.reconnecting = false;
+            inner.stream_failed = false;
             inner.stops += 1;
         }
 
@@ -711,6 +864,21 @@ mod tests {
             inner.decoder_finished && inner.loaded && !inner.paused
         }
 
+        fn is_connecting(&self) -> bool {
+            lock(&self.state).connecting
+        }
+
+        fn is_reconnecting(&self) -> bool {
+            lock(&self.state).reconnecting
+        }
+
+        fn take_stream_failed(&self) -> bool {
+            let mut inner = lock(&self.state);
+            let failed = inner.stream_failed;
+            inner.stream_failed = false;
+            failed
+        }
+
         fn set_volume(&mut self, volume: f32) {
             lock(&self.state).volume = volume;
         }
@@ -733,7 +901,7 @@ mod tests {
         let mut player = Player::new(engine);
         player.play(&playlist);
 
-        assert_eq!(lock(&state).played, vec![present.clone()]);
+        assert_eq!(lock(&state).played, file_sources(vec![present.clone()]));
         let snapshot = player.state();
         assert_eq!(
             snapshot.current_track.as_ref().map(|t| t.path.clone()),
@@ -766,7 +934,7 @@ mod tests {
 
         assert_eq!(
             lock(&state).played,
-            vec![first, second],
+            file_sources(vec![first, second]),
             "manual next must not repeat the current track"
         );
         assert_eq!(player.state().current_track.unwrap().title, "Second");
@@ -824,7 +992,7 @@ mod tests {
         let mut player = Player::new(engine);
         player.play_from(&playlist, 2);
 
-        assert_eq!(lock(&state).played, vec![third.clone()]);
+        assert_eq!(lock(&state).played, file_sources(vec![third.clone()]));
         assert_eq!(player.state().current_track.unwrap().title, "Third");
 
         // Remaining tracks follow in playlist order, wrapping around.
@@ -836,7 +1004,7 @@ mod tests {
         assert_eq!(player.state().current_track.unwrap().title, "Second");
         assert_eq!(
             lock(&state).played,
-            vec![third, fourth, first, second],
+            file_sources(vec![third, fourth, first, second]),
             "clicked track first, then rotated queue order"
         );
         // The stored playlist order is untouched.
@@ -862,7 +1030,7 @@ mod tests {
 
         assert_eq!(
             lock(&state).played,
-            vec![paths[2].clone()],
+            file_sources(vec![paths[2].clone()]),
             "clicked track must play first even with shuffle on"
         );
         assert_eq!(player.state().current_track.unwrap().title, "Three");
@@ -905,7 +1073,7 @@ mod tests {
         let mut player = Player::new(engine);
         player.play_from(&playlist, 0);
 
-        assert_eq!(lock(&state).played, vec![present.clone()]);
+        assert_eq!(lock(&state).played, file_sources(vec![present.clone()]));
         assert_eq!(player.state().current_track.unwrap().path, present);
     }
 
@@ -941,7 +1109,7 @@ mod tests {
         let mut player = Player::new(engine);
         player.play(&playlist);
 
-        assert_eq!(lock(&state).played, vec![good.clone()]);
+        assert_eq!(lock(&state).played, file_sources(vec![good.clone()]));
         let snapshot = player.state();
         assert_eq!(
             snapshot.current_track.as_ref().map(|t| t.path.clone()),
@@ -973,7 +1141,10 @@ mod tests {
 
         let snapshot = player.state();
 
-        assert_eq!(lock(&state).played, vec![first.clone(), first]);
+        assert_eq!(
+            lock(&state).played,
+            file_sources(vec![first.clone(), first])
+        );
         assert_eq!(snapshot.current_track.unwrap().title, "First");
         assert!(snapshot.playing);
     }
@@ -998,7 +1169,7 @@ mod tests {
         let snapshot = player.state();
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
-        assert_eq!(lock(&state).played, vec![first, second]);
+        assert_eq!(lock(&state).played, file_sources(vec![first, second]));
     }
 
     #[test]
@@ -1074,7 +1245,10 @@ mod tests {
         player.seek(4.0);
         player.previous();
 
-        assert_eq!(lock(&state).played, vec![first, second.clone(), second]);
+        assert_eq!(
+            lock(&state).played,
+            file_sources(vec![first, second.clone(), second])
+        );
         assert_eq!(player.state().current_track.unwrap().title, "Second");
     }
 
@@ -1094,7 +1268,10 @@ mod tests {
         player.seek(2.0);
         player.previous();
 
-        assert_eq!(lock(&state).played, vec![first.clone(), second, first]);
+        assert_eq!(
+            lock(&state).played,
+            file_sources(vec![first.clone(), second, first])
+        );
         assert_eq!(player.state().current_track.unwrap().title, "First");
     }
 
@@ -1112,7 +1289,10 @@ mod tests {
         player.play(&playlist);
         player.previous();
 
-        assert_eq!(lock(&state).played, vec![first.clone(), first]);
+        assert_eq!(
+            lock(&state).played,
+            file_sources(vec![first.clone(), first])
+        );
         assert_eq!(player.state().current_track.unwrap().title, "First");
     }
 
@@ -1133,7 +1313,7 @@ mod tests {
         std::fs::remove_file(&second).expect("second should be deletable");
         player.next();
 
-        assert_eq!(lock(&state).played, vec![first, third]);
+        assert_eq!(lock(&state).played, file_sources(vec![first, third]));
         let snapshot = player.state();
         assert_eq!(snapshot.current_track.as_ref().unwrap().title, "Third");
         assert!(
@@ -1169,12 +1349,12 @@ mod tests {
             lock(&state)
                 .attempts
                 .iter()
-                .filter(|path| **path == first)
+                .filter(|source| **source == PlaySource::File(first.clone()))
                 .count(),
             2,
             "initial play plus exactly one restart attempt"
         );
-        assert_eq!(lock(&state).played, vec![first]);
+        assert_eq!(lock(&state).played, file_sources(vec![first]));
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).stops >= 1);
@@ -1204,8 +1384,14 @@ mod tests {
         player.previous();
 
         let snapshot = player.state();
-        assert_eq!(lock(&state).attempts, vec![first.clone(), second.clone()]);
-        assert_eq!(lock(&state).played, vec![first.clone(), second]);
+        assert_eq!(
+            lock(&state).attempts,
+            file_sources(vec![first.clone(), second.clone()])
+        );
+        assert_eq!(
+            lock(&state).played,
+            file_sources(vec![first.clone(), second])
+        );
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).stops >= 1);
@@ -1233,10 +1419,10 @@ mod tests {
         let snapshot = player.state();
         assert_eq!(
             lock(&state).attempts,
-            vec![first.clone()],
+            file_sources(vec![first.clone()]),
             "restart must check existence before calling the engine"
         );
-        assert_eq!(lock(&state).played, vec![first]);
+        assert_eq!(lock(&state).played, file_sources(vec![first]));
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).stops >= 1);
@@ -1264,7 +1450,10 @@ mod tests {
         player.previous();
 
         let snapshot = player.state();
-        assert_eq!(lock(&state).attempts, vec![first.clone(), first]);
+        assert_eq!(
+            lock(&state).attempts,
+            file_sources(vec![first.clone(), first])
+        );
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).stops >= 1);
@@ -1378,7 +1567,7 @@ mod tests {
 
         player.next();
 
-        assert_eq!(lock(&state).played, vec![first, second]);
+        assert_eq!(lock(&state).played, file_sources(vec![first, second]));
     }
 
     #[test]
@@ -1418,5 +1607,189 @@ mod tests {
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).played.is_empty());
+    }
+
+    #[test]
+    fn play_station_setzt_radio_modus_und_state() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let station_b = station("Sender B", "http://example.com/b.mp3");
+        let stations = vec![station_a.clone(), station_b.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+
+        let snapshot = player.state();
+        assert_eq!(
+            snapshot.current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
+        assert!(snapshot.is_radio);
+        assert_eq!(snapshot.current_track, None);
+        assert_eq!(snapshot.duration_secs, None);
+        assert_eq!(
+            lock(&state).played,
+            vec![PlaySource::Url(station_a.url.clone())]
+        );
+        assert!(!snapshot.connecting);
+        assert!(!snapshot.reconnecting);
+
+        lock(&state).connecting = true;
+        lock(&state).reconnecting = true;
+        let snapshot = player.state();
+        assert!(snapshot.connecting);
+        assert!(snapshot.reconnecting);
+    }
+
+    #[test]
+    fn next_und_previous_wechseln_den_sender_in_listenreihenfolge() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let station_b = station("Sender B", "http://example.com/b.mp3");
+        let station_c = station("Sender C", "http://example.com/c.mp3");
+        let stations = vec![station_a.clone(), station_b.clone(), station_c.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+
+        player.next();
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_b.id)
+        );
+        player.next();
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_c.id)
+        );
+        player.next();
+        let snapshot = player.state();
+        assert_eq!(snapshot.current_station, None);
+        assert!(!snapshot.is_radio);
+        assert!(lock(&state).stops >= 1);
+
+        // previous() at the first station restarts that station.
+        player.play_station(&station_a, &stations);
+        player.previous();
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
+        assert_eq!(
+            lock(&state).played,
+            vec![
+                PlaySource::Url(station_a.url.clone()),
+                PlaySource::Url(station_b.url.clone()),
+                PlaySource::Url(station_c.url.clone()),
+                PlaySource::Url(station_a.url.clone()),
+                PlaySource::Url(station_a.url.clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn next_zu_unerreichbarem_sender_stoppt_und_meldet() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let station_b = station("Sender B", "http://example.com/b.mp3");
+        let station_c = station("Sender C", "http://example.com/c.mp3");
+        let stations = vec![station_a.clone(), station_b.clone(), station_c.clone()];
+
+        let (engine, state) = mock_engine();
+        lock(&state).fail_urls.insert(station_b.url.clone());
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+        player.next();
+
+        let snapshot = player.state();
+        assert_eq!(snapshot.current_station, None);
+        assert!(!snapshot.is_radio);
+        let message = snapshot
+            .message
+            .expect("unreachable station should be reported");
+        assert!(
+            message.contains("Sender B") && message.contains("Could not reach"),
+            "message should name the unreachable station: {message}"
+        );
+        // No skipping ahead to the next station.
+        assert_eq!(
+            lock(&state).played,
+            vec![
+                PlaySource::Url(station_a.url.clone()),
+                PlaySource::Url(station_b.url.clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn automatischer_uebergang_greift_im_radio_modus_nicht() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let stations = vec![station_a.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+        mark_finished(&state);
+
+        let snapshot = player.state();
+        assert_eq!(
+            snapshot.current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
+        assert!(snapshot.is_radio);
+        assert_eq!(lock(&state).played.len(), 1);
+    }
+
+    #[test]
+    fn stream_failed_waehrend_des_laufens_raeumt_sender_ab_und_meldet() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let stations = vec![station_a.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+        lock(&state).stream_failed = true;
+
+        let snapshot = player.state();
+        assert_eq!(snapshot.current_station, None);
+        assert!(!snapshot.is_radio);
+        let message = snapshot.message.expect("stream failure should be reported");
+        assert!(
+            message.contains("Sender A") && message.contains("Could not reach"),
+            "message should name the failed station: {message}"
+        );
+        assert!(lock(&state).stops >= 1);
+
+        // The failure is reported exactly once.
+        let snapshot = player.state();
+        assert_eq!(snapshot.message, None);
+        assert_eq!(snapshot.current_station, None);
+    }
+
+    #[test]
+    fn shuffle_und_repeat_wirken_im_radio_modus_nicht() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let station_b = station("Sender B", "http://example.com/b.mp3");
+        let station_c = station("Sender C", "http://example.com/c.mp3");
+        let stations = vec![station_a.clone(), station_b.clone(), station_c.clone()];
+
+        let (engine, _state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.set_shuffle(true);
+        player.set_repeat(Repeat::All);
+        player.play_station(&station_a, &stations);
+
+        player.next();
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_b.id)
+        );
+        player.next();
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_c.id)
+        );
+        // Repeat::All must not wrap to the first station.
+        player.next();
+        assert_eq!(player.state().current_station, None);
     }
 }

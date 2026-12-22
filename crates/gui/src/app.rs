@@ -11,9 +11,9 @@
 //! starting instead of failing; transport controls still update state.
 
 use std::io;
-use std::path::Path;
 use std::time::Duration;
 
+use core::audio::PlaySource;
 use core::equalizer::Equalizer;
 use core::output::PlayerOutput;
 use core::player::{PlaybackEngine, Player, PlayerState};
@@ -76,7 +76,7 @@ fn visualizer_height_for(available_height: f32) -> f32 {
 struct NullEngine;
 
 impl PlaybackEngine for NullEngine {
-    fn play(&mut self, _path: &Path) -> io::Result<()> {
+    fn play(&mut self, _source: &PlaySource) -> io::Result<()> {
         Ok(())
     }
 

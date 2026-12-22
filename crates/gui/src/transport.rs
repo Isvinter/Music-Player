@@ -435,6 +435,10 @@ mod tests {
     fn empty_state() -> PlayerState {
         PlayerState {
             current_track: None,
+            current_station: None,
+            is_radio: false,
+            connecting: false,
+            reconnecting: false,
             position_secs: 0.0,
             duration_secs: None,
             playing: false,
