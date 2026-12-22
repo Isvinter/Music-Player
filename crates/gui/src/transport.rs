@@ -17,9 +17,11 @@ use crate::app::App;
 
 /// Which transport controls are usable for the current state.
 ///
-/// `play` starts the selected playlist when no track is loaded yet, so it
-/// is enabled whenever either a track is loaded or the selected playlist
-/// has tracks. Previous/next and seek need a loaded track.
+/// `play` starts the selected playlist (or, in the radio view, the
+/// selected station) when nothing is loaded yet, so it is enabled
+/// whenever a track or station is loaded or the selected playlist has
+/// tracks. Previous/next need a loaded track or station; seek needs a
+/// track with a duration. In radio mode shuffle and repeat are off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportEnabled {
     pub play_pause: bool,
@@ -32,17 +34,22 @@ pub struct TransportEnabled {
 }
 
 impl TransportEnabled {
-    pub fn for_state(state: &PlayerState, selected_has_tracks: bool, has_duration: bool) -> Self {
+    pub fn for_state(
+        state: &PlayerState,
+        selected_has_tracks: bool,
+        has_duration: bool,
+        is_radio: bool,
+    ) -> Self {
         let has_track = state.current_track.is_some();
-        let any_target = has_track || selected_has_tracks;
+        let any_target = has_track || is_radio || selected_has_tracks;
         TransportEnabled {
             play_pause: any_target,
-            previous: has_track,
-            next: has_track,
-            seek: has_track && has_duration,
+            previous: has_track || is_radio,
+            next: has_track || is_radio,
+            seek: has_track && has_duration && !is_radio,
             volume: any_target,
-            shuffle: any_target,
-            repeat: any_target,
+            shuffle: any_target && !is_radio,
+            repeat: any_target && !is_radio,
         }
     }
 }
@@ -180,6 +187,7 @@ fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
         state,
         selected_has_tracks(&app.playlists, app.selected),
         state.duration_secs.is_some_and(|duration| duration > 0.0),
+        state.is_radio,
     )
 }
 
@@ -189,7 +197,7 @@ fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
 /// playback controls; their active state is shown by a lighter fill.
 pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let enabled = enabled_for(app, state);
-    let has_track = state.current_track.is_some();
+    let has_loaded = state.current_track.is_some() || state.current_station.is_some();
     // `horizontal_centered` does not centre here (it anchors at the
     // left edge of the allocate_ui child), so centre the fixed-width
     // group explicitly with a leading space.
@@ -214,10 +222,10 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
             .on_hover_text(if state.playing { "Pause" } else { "Play" })
             .clicked()
         {
-            if has_track {
+            if has_loaded {
                 app.player.toggle();
-            } else if let Some(playlist) = app.playlists.get(app.selected).cloned() {
-                app.player.play(&playlist);
+            } else {
+                app.play_selected_source();
             }
         }
         if ui
@@ -531,7 +539,7 @@ mod tests {
 
     #[test]
     fn transport_ist_ohne_playlist_und_titel_deaktiviert() {
-        let enabled = TransportEnabled::for_state(&empty_state(), false, false);
+        let enabled = TransportEnabled::for_state(&empty_state(), false, false, false);
         assert!(!enabled.play_pause);
         assert!(!enabled.previous);
         assert!(!enabled.next);
@@ -543,7 +551,7 @@ mod tests {
 
     #[test]
     fn transport_mit_playlist_startet_aber_navigiert_noch_nicht() {
-        let enabled = TransportEnabled::for_state(&empty_state(), true, false);
+        let enabled = TransportEnabled::for_state(&empty_state(), true, false, false);
         assert!(enabled.play_pause);
         assert!(enabled.volume);
         assert!(enabled.shuffle);
@@ -560,7 +568,21 @@ mod tests {
             std::path::Path::new("/music/Song.mp3"),
         ));
         state.duration_secs = Some(180.0);
-        let enabled = TransportEnabled::for_state(&state, false, true);
+        let enabled = TransportEnabled::for_state(&state, false, true, false);
         assert!(enabled.previous && enabled.next && enabled.seek && enabled.play_pause);
+    }
+
+    #[test]
+    fn transport_im_radio_modus_deaktiviert_shuffle_repeat_und_seek() {
+        let mut state = empty_state();
+        state.current_station = Some(core::radio::RadioStation::new(
+            "S".to_owned(),
+            "http://x/s.mp3".to_owned(),
+            None,
+        ));
+        state.is_radio = true;
+        let enabled = TransportEnabled::for_state(&state, false, false, true);
+        assert!(enabled.previous && enabled.next && enabled.play_pause);
+        assert!(!enabled.shuffle && !enabled.repeat && !enabled.seek);
     }
 }

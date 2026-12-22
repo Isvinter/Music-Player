@@ -2,6 +2,7 @@ mod app;
 mod equalizer_panel;
 mod heading;
 mod playlist_panel;
+mod radio_panel;
 mod settings_panel;
 mod transport;
 mod visualizer;

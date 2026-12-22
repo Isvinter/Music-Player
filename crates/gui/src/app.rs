@@ -19,11 +19,13 @@ use core::output::PlayerOutput;
 use core::player::{PlaybackEngine, Player, PlayerState};
 use core::playlist::{Playlist, PlaylistStore};
 use core::presets::PresetStore;
+use core::radio::{RadioStation, RadioStore};
 use eframe::egui;
 
 use crate::equalizer_panel;
 use crate::heading;
 use crate::playlist_panel;
+use crate::radio_panel;
 use crate::settings_panel::{self, Settings, SettingsStore};
 use crate::transport;
 use crate::visualizer;
@@ -119,10 +121,37 @@ fn create_player() -> (Player, bool) {
     }
 }
 
+/// Which list the bottom panel shows: playlists or radio stations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BottomView {
+    Playlists,
+    Radios,
+}
+
 pub struct App {
     pub player: Player,
     pub playlists: Vec<Playlist>,
     pub selected: usize,
+    /// Which view the bottom panel shows.
+    pub bottom_view: BottomView,
+    /// Radio stations (persisted via [`RadioStore`]).
+    pub radios: Vec<RadioStation>,
+    /// Radio persistence (JSON in the app data directory).
+    pub radio_store: RadioStore,
+    /// Index of the selected radio station in `radios`.
+    pub selected_radio: usize,
+    /// Last radio-panel status (added/removed/saved, load errors).
+    pub radio_status: Option<String>,
+    /// Whether the "add radio station" dialog is open.
+    pub show_add_radio: bool,
+    /// Whether the "edit radio station" dialog is open.
+    pub show_edit_radio: bool,
+    /// Index of the station being edited, when `show_edit_radio`.
+    pub edit_radio_index: Option<usize>,
+    /// Buffers for the add/edit radio dialogs.
+    pub radio_name: String,
+    pub radio_url: String,
+    pub radio_genre: String,
     pub eq: Equalizer,
     pub visualizer_bars: usize,
     pub visualizer_gradient: bool,
@@ -190,6 +219,24 @@ impl App {
                 Some(format!("Playlists konnten nicht geladen werden: {error}")),
             ),
         };
+        // Load persisted radio stations like the playlists: a missing
+        // file yields an empty list, a corrupt or unreadable one starts
+        // empty with a message instead of crashing.
+        let radio_store = RadioStore::default();
+        let (radios, radio_status) = match radio_store.load() {
+            Ok(radios) => (radios, None),
+            Err(core::radio::StoreError::Corrupt) => (
+                Vec::new(),
+                Some(
+                    "Radiosender-Datei ist beschädigt – Radiosender wurden nicht geladen."
+                        .to_owned(),
+                ),
+            ),
+            Err(core::radio::StoreError::Io(error)) => (
+                Vec::new(),
+                Some(format!("Radiosender konnten nicht geladen werden: {error}")),
+            ),
+        };
         // Load persisted settings; a missing file yields the defaults,
         // a corrupt or unreadable one starts with defaults and a status
         // message instead of crashing (mirrors the playlist load above).
@@ -226,6 +273,17 @@ impl App {
             player,
             playlists,
             selected: 0,
+            bottom_view: BottomView::Playlists,
+            radios,
+            radio_store,
+            selected_radio: 0,
+            radio_status,
+            show_add_radio: false,
+            show_edit_radio: false,
+            edit_radio_index: None,
+            radio_name: String::new(),
+            radio_url: String::new(),
+            radio_genre: String::new(),
             eq,
             visualizer_bars: settings.visualizer_bars,
             visualizer_gradient: settings.visualizer_gradient,
@@ -263,6 +321,55 @@ impl App {
                     "Playlists konnten nicht gespeichert werden: {error}"
                 ));
                 false
+            }
+        }
+    }
+
+    /// Saves `radios` atomically via [`RadioStore::save`]. On failure
+    /// the error is stored in `radio_status` and `false` is returned,
+    /// so callers only report success when this is true.
+    pub fn persist_radios(&mut self) -> bool {
+        match self.radio_store.save(&self.radios) {
+            Ok(()) => true,
+            Err(error) => {
+                self.radio_status = Some(format!(
+                    "Radiosender konnten nicht gespeichert werden: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Starts playback of the station at `index` and selects it. An
+    /// out-of-range index does nothing.
+    pub fn play_station_at(&mut self, index: usize) {
+        let Some(station) = self.radios.get(index).cloned() else {
+            return;
+        };
+        self.selected_radio = index;
+        let radios = self.radios.clone();
+        self.player.play_station(&station, &radios);
+    }
+
+    /// Toggles playback when a track or station is loaded; otherwise
+    /// starts the currently selected source: the selected station in
+    /// the radio view, or the selected playlist in the playlist view.
+    pub fn play_selected_source(&mut self) {
+        let state = self.player.state();
+        if state.current_track.is_some() || state.current_station.is_some() {
+            self.player.toggle();
+            return;
+        }
+        match self.bottom_view {
+            BottomView::Radios => {
+                if self.selected_radio < self.radios.len() {
+                    self.play_station_at(self.selected_radio);
+                }
+            }
+            BottomView::Playlists => {
+                if let Some(playlist) = self.playlists.get(self.selected).cloned() {
+                    self.player.play(&playlist);
+                }
             }
         }
     }
@@ -400,7 +507,24 @@ impl App {
             .default_size(380.0)
             .min_size(140.0)
             .show(ui, |ui| {
-                playlist_panel::show(ui, self, state);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.bottom_view == BottomView::Playlists, "Playlists")
+                        .clicked()
+                    {
+                        self.bottom_view = BottomView::Playlists;
+                    }
+                    if ui
+                        .selectable_label(self.bottom_view == BottomView::Radios, "Radiosender")
+                        .clicked()
+                    {
+                        self.bottom_view = BottomView::Radios;
+                    }
+                });
+                match self.bottom_view {
+                    BottomView::Playlists => playlist_panel::show(ui, self, state),
+                    BottomView::Radios => radio_panel::show(ui, self, state),
+                }
             });
     }
 
@@ -409,27 +533,51 @@ impl App {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    heading::show(ui, "Aktueller Track");
-                    match &state.current_track {
-                        Some(track) => {
-                            ui.label(egui::RichText::new(&track.title).strong().size(16.0));
-                            if let Some(artist) = &track.artist {
-                                ui.label(format!("Künstler: {artist}"));
-                            }
-                            if let Some(album) = &track.album {
-                                ui.label(format!("Album: {album}"));
-                            }
-                            ui.label(format!(
-                                "Position: {} / {}",
-                                transport::format_time(state.position_secs),
-                                state
-                                    .duration_secs
-                                    .map_or_else(|| "--:--".to_string(), transport::format_time)
-                            ));
-                            ui.label(if state.playing { "Läuft" } else { "Pausiert" });
+                    if let Some(station) = &state.current_station {
+                        heading::show(ui, "Aktueller Sender");
+                        ui.label(egui::RichText::new(&station.name).strong().size(16.0));
+                        if let Some(genre) = &station.genre {
+                            ui.label(format!("Genre: {genre}"));
                         }
-                        None => {
-                            ui.label("Kein Titel läuft. Playlist unten wählen und Play drücken.");
+                        ui.label(format!(
+                            "Position: {} / --:--",
+                            transport::format_time(state.position_secs)
+                        ));
+                        ui.label(if state.connecting {
+                            "Verbinde …"
+                        } else if state.reconnecting {
+                            "Verbindung wird wiederhergestellt …"
+                        } else if state.playing {
+                            "Läuft"
+                        } else {
+                            "Pausiert"
+                        });
+                    } else {
+                        heading::show(ui, "Aktueller Track");
+                        match &state.current_track {
+                            Some(track) => {
+                                ui.label(egui::RichText::new(&track.title).strong().size(16.0));
+                                if let Some(artist) = &track.artist {
+                                    ui.label(format!("Künstler: {artist}"));
+                                }
+                                if let Some(album) = &track.album {
+                                    ui.label(format!("Album: {album}"));
+                                }
+                                ui.label(format!(
+                                    "Position: {} / {}",
+                                    transport::format_time(state.position_secs),
+                                    state.duration_secs.map_or_else(
+                                        || "--:--".to_string(),
+                                        transport::format_time
+                                    )
+                                ));
+                                ui.label(if state.playing { "Läuft" } else { "Pausiert" });
+                            }
+                            None => {
+                                ui.label(
+                                    "Kein Titel läuft. Playlist unten wählen und Play drücken.",
+                                );
+                            }
                         }
                     }
                 });
@@ -448,16 +596,20 @@ impl eframe::App for App {
         // Space toggles playback, like most players. `consume_key`
         // returns false when a text field already consumed the keystroke
         // for editing, so typing a space in a name field does nothing.
-        // When no track is loaded yet, Space starts the selected
-        // playlist, mirroring the Play button.
+        // When nothing is loaded yet, Space starts the selected
+        // source of the visible bottom view, mirroring the Play button.
         if ui
             .ctx()
             .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
         {
-            if self.player.state().current_track.is_some() {
+            let loaded = {
+                let state = self.player.state();
+                state.current_track.is_some() || state.current_station.is_some()
+            };
+            if loaded {
                 self.player.toggle();
-            } else if let Some(playlist) = self.playlists.get(self.selected).cloned() {
-                self.player.play(&playlist);
+            } else {
+                self.play_selected_source();
             }
         }
         // Poll once per frame: state() lazily advances to the next track
@@ -472,10 +624,11 @@ impl eframe::App for App {
         // out, so `playing` is already false while the next track
         // still has to be started by the `state()` poll above.
         // Gating on `playing` alone froze playback at every track
-        // change until the next mouse/keyboard input. Paused and idle
-        // frames are not redrawn, so paused bars freeze and idle CPU
-        // stays near zero.
-        if state.playing || state.draining {
+        // change until the next mouse/keyboard input. `connecting` and
+        // `reconnecting` keep radio status updates flowing while the
+        // stream is not playing yet. Paused and idle frames are not
+        // redrawn, so paused bars freeze and idle CPU stays near zero.
+        if state.playing || state.draining || state.connecting || state.reconnecting {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
@@ -507,5 +660,69 @@ mod tests {
     fn visualizer_hoehe_wird_bei_zu_kleinem_panel_auf_null_geklemmt() {
         assert_eq!(visualizer_height_for(98.0), 0.0);
         assert_eq!(visualizer_height_for(40.0), 0.0);
+    }
+
+    #[test]
+    fn play_selected_source_spielt_ausgewaehlten_sender_in_radio_ansicht() {
+        let mut app = App::new();
+        app.player = Player::new(NullEngine);
+        app.radios = vec![
+            core::radio::RadioStation::new("Erster".to_owned(), "http://x/1.mp3".to_owned(), None),
+            core::radio::RadioStation::new(
+                "Zweiter".to_owned(),
+                "http://x/2.mp3".to_owned(),
+                Some("Pop".to_owned()),
+            ),
+        ];
+        app.bottom_view = BottomView::Radios;
+        app.selected_radio = 1;
+
+        app.play_selected_source();
+
+        assert_eq!(
+            app.player
+                .state()
+                .current_station
+                .as_ref()
+                .map(|station| station.name.as_str()),
+            Some("Zweiter")
+        );
+        assert_eq!(app.selected_radio, 1);
+    }
+
+    #[test]
+    fn play_selected_source_in_playlist_ansicht_mit_leerer_playlist_startet_keinen_sender() {
+        let mut app = App::new();
+        app.player = Player::new(NullEngine);
+        app.playlists = vec![Playlist::new("Leer")];
+        app.selected = 0;
+        app.radios = vec![core::radio::RadioStation::new(
+            "Sender".to_owned(),
+            "http://x/s.mp3".to_owned(),
+            None,
+        )];
+        app.bottom_view = BottomView::Playlists;
+        app.selected_radio = 0;
+
+        app.play_selected_source();
+
+        let state = app.player.state();
+        assert!(state.current_station.is_none());
+        assert!(state.current_track.is_none());
+    }
+
+    #[test]
+    fn play_station_at_mit_ungueltigem_index_startet_nichts() {
+        let mut app = App::new();
+        app.player = Player::new(NullEngine);
+        app.radios = vec![core::radio::RadioStation::new(
+            "Sender".to_owned(),
+            "http://x/s.mp3".to_owned(),
+            None,
+        )];
+
+        app.play_station_at(99);
+
+        assert!(app.player.state().current_station.is_none());
     }
 }
