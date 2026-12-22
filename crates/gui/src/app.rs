@@ -60,6 +60,25 @@ const TOP_GAP: f32 = 4.0;
 const TOP_SEEK_HEIGHT: f32 = 28.0;
 const TOP_CONTROLS_HEIGHT: f32 = 36.0;
 
+/// What a Space press should do, depending on text-input focus and
+/// whether a track or station is currently loaded.
+#[derive(Debug, PartialEq, Eq)]
+enum SpaceAction {
+    Ignore,
+    Toggle,
+    StartSelected,
+}
+
+fn space_action(text_edit_focused: bool, loaded: bool) -> SpaceAction {
+    if text_edit_focused {
+        SpaceAction::Ignore
+    } else if loaded {
+        SpaceAction::Toggle
+    } else {
+        SpaceAction::StartSelected
+    }
+}
+
 /// Height left for the visualizer in a top panel of `available_height`,
 /// after reserving the message, seek and transport rows. Clamped at
 /// zero for panels too small to show any bars.
@@ -593,23 +612,28 @@ impl Default for App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Space toggles playback, like most players. `consume_key`
-        // returns false when a text field already consumed the keystroke
-        // for editing, so typing a space in a name field does nothing.
-        // When nothing is loaded yet, Space starts the selected
-        // source of the visible bottom view, mirroring the Play button.
-        if ui
-            .ctx()
-            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        // Space toggles playback, like most players. When a text field
+        // is focused, the space belongs to the field: `consume_key`
+        // does not check focus (and `TextEdit` reads events via the
+        // non-mutating `filtered_events`), so only consume the key and
+        // act when no text field is focused. When nothing is loaded
+        // yet, Space starts the selected source of the visible bottom
+        // view, mirroring the Play button.
+        let text_edit_focused = ui.ctx().text_edit_focused();
+        if !text_edit_focused
+            && ui
+                .ctx()
+                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space))
         {
             let loaded = {
                 let state = self.player.state();
                 state.current_track.is_some() || state.current_station.is_some()
             };
-            if loaded {
-                self.player.toggle();
-            } else {
-                self.play_selected_source();
+            match space_action(text_edit_focused, loaded) {
+                // Unreachable: guarded by `!text_edit_focused` above.
+                SpaceAction::Ignore => {}
+                SpaceAction::Toggle => self.player.toggle(),
+                SpaceAction::StartSelected => self.play_selected_source(),
             }
         }
         // Poll once per frame: state() lazily advances to the next track
@@ -660,6 +684,18 @@ mod tests {
     fn visualizer_hoehe_wird_bei_zu_kleinem_panel_auf_null_geklemmt() {
         assert_eq!(visualizer_height_for(98.0), 0.0);
         assert_eq!(visualizer_height_for(40.0), 0.0);
+    }
+
+    #[test]
+    fn space_action_ignoriert_bei_aktivem_textfeld() {
+        assert_eq!(space_action(true, true), SpaceAction::Ignore);
+        assert_eq!(space_action(true, false), SpaceAction::Ignore);
+    }
+
+    #[test]
+    fn space_action_ohne_textfeld_wechselt_oder_startet() {
+        assert_eq!(space_action(false, true), SpaceAction::Toggle);
+        assert_eq!(space_action(false, false), SpaceAction::StartSelected);
     }
 
     #[test]
