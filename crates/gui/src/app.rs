@@ -588,13 +588,15 @@ impl App {
                         .add(
                             egui::Button::selectable(
                                 playlists_selected,
-                                egui::RichText::new("Playlists").color(if playlists_selected {
-                                    theme::ACCENT_TEXT
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                }),
+                                egui::RichText::new("Playlists")
+                                    .size(theme::FONT_HEADING)
+                                    .color(if playlists_selected {
+                                        theme::ACCENT_TEXT
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    }),
                             )
-                            .min_size(egui::vec2(120.0, theme::BUTTON_HEIGHT))
+                            .min_size(egui::vec2(130.0, 40.0))
                             .corner_radius(theme::RADIUS_MD)
                             .fill(if playlists_selected {
                                 theme::ACCENT
@@ -619,13 +621,15 @@ impl App {
                         .add(
                             egui::Button::selectable(
                                 radios_selected,
-                                egui::RichText::new("Radiosender").color(if radios_selected {
-                                    theme::ACCENT_TEXT
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                }),
+                                egui::RichText::new("Radiosender")
+                                    .size(theme::FONT_HEADING)
+                                    .color(if radios_selected {
+                                        theme::ACCENT_TEXT
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    }),
                             )
-                            .min_size(egui::vec2(120.0, theme::BUTTON_HEIGHT))
+                            .min_size(egui::vec2(130.0, 40.0))
                             .corner_radius(theme::RADIUS_MD)
                             .fill(if radios_selected {
                                 theme::ACCENT

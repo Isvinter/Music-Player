@@ -28,7 +28,7 @@ use core::playlist::Playlist;
 use eframe::egui;
 
 use crate::app::App;
-use crate::{heading, theme, transport};
+use crate::{theme, transport};
 
 /// Row height (sans inter-row spacing) used by `show_rows`; every row
 /// is forced to exactly this height so the virtualization math holds.
@@ -689,8 +689,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         app.selected = app.playlists.len().saturating_sub(1);
     }
 
-    heading::show(ui, "Playlist");
-
+    // No panel heading here: the bottom-panel tabs already name
+    // this view (and carry the heading font size).
     show_toolbar(ui, app);
 
     if let Some(status) = &app.playlist_status {
