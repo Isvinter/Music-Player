@@ -13,10 +13,10 @@ use core::radio::{validate_station, RadioStation, RadioValidationError};
 use eframe::egui;
 
 use crate::app::App;
-use crate::heading;
+use crate::{heading, theme};
 
 /// Row height (sans inter-row spacing) used by the list.
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = crate::theme::ROW_HEIGHT;
 /// Fixed column widths; only the name column stretches.
 const GENRE_WIDTH: f32 = 160.0;
 const URL_WIDTH: f32 = 360.0;
@@ -62,6 +62,26 @@ fn text_cell(ui: &mut egui::Ui, width: f32, rich: egui::RichText) -> egui::Respo
         response
     })
     .inner
+}
+
+fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
+    ui.allocate_ui(egui::vec2(width, ROW_HEIGHT), |ui| {
+        ui.set_width(width);
+        ui.label(
+            egui::RichText::new(text)
+                .strong()
+                .color(theme::TEXT_SECONDARY),
+        );
+    });
+}
+
+fn show_header(ui: &mut egui::Ui, name_width: f32) {
+    ui.horizontal(|ui| {
+        header_cell(ui, name_width, "Sender");
+        header_cell(ui, GENRE_WIDTH, "Genre");
+        header_cell(ui, URL_WIDTH, "Stream-URL");
+        header_cell(ui, REMOVE_WIDTH, "");
+    });
 }
 
 fn show_toolbar(ui: &mut egui::Ui, app: &mut App) {
@@ -243,6 +263,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     }
 
     let current_id = state.current_station.as_ref().map(|station| station.id);
+    let spacing = ui.spacing().item_spacing.x;
+    let name_width =
+        (ui.available_width() - GENRE_WIDTH - URL_WIDTH - REMOVE_WIDTH - 3.0 * spacing).max(80.0);
+    show_header(ui, name_width);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -254,10 +278,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                 ui.label("Keine Radiosender. Lege einen neuen Sender an.");
                 return;
             }
-            let spacing = ui.spacing().item_spacing.x;
-            let name_width =
-                (ui.available_width() - GENRE_WIDTH - URL_WIDTH - REMOVE_WIDTH - 3.0 * spacing)
-                    .max(80.0);
             let mut pending_select: Option<usize> = None;
             let mut pending_play: Option<usize> = None;
             let mut pending_remove: Option<usize> = None;
@@ -266,27 +286,35 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                 let is_current = current_id == Some(station.id);
                 let mut frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0));
                 if is_current {
-                    frame = frame.fill(egui::Color32::from_rgb(62, 82, 118));
+                    frame = frame.fill(theme::ROW_CURRENT);
                 } else if is_selected {
-                    frame = frame.fill(egui::Color32::from_rgb(52, 52, 60));
+                    frame = frame.fill(theme::ROW_SELECTED);
                 }
                 frame.show(ui, |ui| {
                     ui.set_height(ROW_HEIGHT);
                     ui.horizontal(|ui| {
                         let mut name_rich = egui::RichText::new(&station.name);
                         if is_selected || is_current {
-                            name_rich = name_rich.strong();
+                            name_rich = name_rich.strong().color(theme::TEXT_PRIMARY);
                         }
                         let name_response = text_cell(ui, name_width, name_rich);
                         let genre_response = text_cell(
                             ui,
                             GENRE_WIDTH,
-                            egui::RichText::new(or_dash(&station.genre)),
+                            egui::RichText::new(or_dash(&station.genre))
+                                .color(theme::TEXT_SECONDARY),
                         );
-                        let url_response =
-                            text_cell(ui, URL_WIDTH, egui::RichText::new(&station.url));
+                        let url_response = text_cell(
+                            ui,
+                            URL_WIDTH,
+                            egui::RichText::new(&station.url).color(theme::TEXT_SECONDARY),
+                        );
                         let remove_response = ui
-                            .add(egui::Button::new("✕").small())
+                            .add(
+                                egui::Button::new("✕")
+                                    .small()
+                                    .corner_radius(theme::RADIUS_SM),
+                            )
                             .on_hover_text("Löschen");
                         let clicked = name_response.clicked()
                             || genre_response.clicked()
@@ -321,6 +349,12 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeilenhoehe_kommt_aus_dem_theme() {
+        assert_eq!(ROW_HEIGHT, crate::theme::ROW_HEIGHT);
+        assert_eq!(ROW_HEIGHT, 28.0);
+    }
 
     #[test]
     fn or_dash_ersetzt_fehltende_genres() {

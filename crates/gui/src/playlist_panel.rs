@@ -28,11 +28,11 @@ use core::playlist::Playlist;
 use eframe::egui;
 
 use crate::app::App;
-use crate::{heading, transport};
+use crate::{heading, theme, transport};
 
 /// Row height (sans inter-row spacing) used by `show_rows`; every row
 /// is forced to exactly this height so the virtualization math holds.
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = crate::theme::ROW_HEIGHT;
 
 /// Multi-selection state for the track list of the selected playlist.
 ///
@@ -373,7 +373,11 @@ fn text_cell(ui: &mut egui::Ui, width: f32, rich: egui::RichText) -> egui::Respo
 fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
     ui.allocate_ui(egui::vec2(width, ROW_HEIGHT), |ui| {
         ui.set_width(width);
-        ui.label(egui::RichText::new(text).strong());
+        ui.label(
+            egui::RichText::new(text)
+                .strong()
+                .color(theme::TEXT_SECONDARY),
+        );
     });
 }
 
@@ -701,7 +705,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label("Keine Playlists. Lege eine neue Playlist an.");
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    "Keine Playlists. Lege eine neue Playlist an.",
+                );
             });
         show_dialogs(ui, app);
         return;
@@ -720,7 +727,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label("Keine Titel. Dateien hinzufügen oder hierher ziehen.");
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    "Keine Titel. Dateien hinzufügen oder hierher ziehen.",
+                );
             });
     } else {
         let current_id = state.current_track.as_ref().map(|track| track.id);
@@ -805,9 +815,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                     let is_selected = selection.is_selected(index);
                     let mut frame = egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0));
                     if is_current {
-                        frame = frame.fill(egui::Color32::from_rgb(62, 82, 118));
+                        frame = frame.fill(theme::ROW_CURRENT);
                     } else if is_selected {
-                        frame = frame.fill(egui::Color32::from_rgb(52, 52, 60));
+                        frame = frame.fill(theme::ROW_SELECTED);
                     }
 
                     let (row_inner, dropped) = ui.dnd_drop_zone(frame, |ui| {
@@ -818,7 +828,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                                     egui::Id::unique(("playlist_drag", index)),
                                     index,
                                     |ui| {
-                                        ui.label("⋮⋮").on_hover_text("Ziehen zum Umordnen");
+                                        ui.label(
+                                            egui::RichText::new("⋮⋮").color(theme::TEXT_MUTED),
+                                        )
+                                        .on_hover_text("Ziehen zum Umordnen");
                                     },
                                 );
                             });
@@ -830,8 +843,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                             };
                             let mut title_rich = egui::RichText::new(title_text);
                             if missing {
-                                title_rich =
-                                    title_rich.color(egui::Color32::from_rgb(230, 140, 120));
+                                title_rich = title_rich.color(theme::DANGER);
+                            } else if is_current {
+                                title_rich = title_rich.color(theme::TEXT_PRIMARY);
                             }
                             let title_response = text_cell(ui, widths.title, title_rich);
                             let artist_response = text_cell(
@@ -851,7 +865,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                             );
 
                             let remove_response = fixed_cell(ui, widths.remove, |ui| {
-                                ui.add(egui::Button::new("✕").small())
+                                ui.add(
+                                    egui::Button::new("✕")
+                                        .small()
+                                        .corner_radius(theme::RADIUS_SM),
+                                )
                             });
 
                             // Any text column selects / starts playback;
@@ -957,6 +975,12 @@ mod tests {
         }
         std::fs::write(path, contents).expect("fixture should be writable");
         path.to_path_buf()
+    }
+
+    #[test]
+    fn zeilenhoehe_kommt_aus_dem_theme() {
+        assert_eq!(ROW_HEIGHT, crate::theme::ROW_HEIGHT);
+        assert_eq!(ROW_HEIGHT, 28.0);
     }
 
     #[test]

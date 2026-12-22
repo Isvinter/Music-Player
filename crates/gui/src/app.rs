@@ -572,14 +572,48 @@ impl App {
             .min_size(140.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let playlists_selected = self.bottom_view == BottomView::Playlists;
                     if ui
-                        .selectable_label(self.bottom_view == BottomView::Playlists, "Playlists")
+                        .add(
+                            egui::Button::selectable(
+                                playlists_selected,
+                                egui::RichText::new("Playlists").color(if playlists_selected {
+                                    theme::ACCENT_TEXT
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }),
+                            )
+                            .min_size(egui::vec2(120.0, theme::BUTTON_HEIGHT))
+                            .corner_radius(theme::RADIUS_MD)
+                            .fill(if playlists_selected {
+                                theme::ACCENT
+                            } else {
+                                theme::SURFACE
+                            }),
+                        )
                         .clicked()
                     {
                         self.bottom_view = BottomView::Playlists;
                     }
+                    let radios_selected = self.bottom_view == BottomView::Radios;
                     if ui
-                        .selectable_label(self.bottom_view == BottomView::Radios, "Radiosender")
+                        .add(
+                            egui::Button::selectable(
+                                radios_selected,
+                                egui::RichText::new("Radiosender").color(if radios_selected {
+                                    theme::ACCENT_TEXT
+                                } else {
+                                    theme::TEXT_PRIMARY
+                                }),
+                            )
+                            .min_size(egui::vec2(120.0, theme::BUTTON_HEIGHT))
+                            .corner_radius(theme::RADIUS_MD)
+                            .fill(if radios_selected {
+                                theme::ACCENT
+                            } else {
+                                theme::SURFACE
+                            }),
+                        )
                         .clicked()
                     {
                         self.bottom_view = BottomView::Radios;
