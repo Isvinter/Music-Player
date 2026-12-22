@@ -320,23 +320,24 @@ impl Player {
         }
     }
 
-    /// Pauses the current track; no-op without one.
+    /// Pauses the current track or station; no-op without either.
     pub fn pause(&mut self) {
-        if self.current_track.is_some() {
+        if self.current_track.is_some() || self.current_station.is_some() {
             self.engine.pause();
         }
     }
 
-    /// Resumes the current track; no-op without one.
+    /// Resumes the current track or station; no-op without either.
     pub fn resume(&mut self) {
-        if self.current_track.is_some() {
+        if self.current_track.is_some() || self.current_station.is_some() {
             self.engine.resume();
         }
     }
 
-    /// Pauses when playing, resumes when paused; no-op without a track.
+    /// Pauses when playing, resumes when paused; no-op without a
+    /// loaded track or station.
     pub fn toggle(&mut self) {
-        if self.current_track.is_none() {
+        if self.current_track.is_none() && self.current_station.is_none() {
             return;
         }
         if self.engine.is_playing() {
@@ -489,7 +490,7 @@ impl Player {
         let current_station = self.current_station.clone();
         let is_radio = current_station.is_some();
         let has_track = current_track.is_some();
-        let playing = has_track && self.engine.is_playing();
+        let playing = (has_track || current_station.is_some()) && self.engine.is_playing();
         // Only when no advance happened in this call can the current
         // track still be draining: an advance either started a fresh
         // track (decoder not finished) or stopped (no track). Checking
@@ -1791,5 +1792,60 @@ mod tests {
         // Repeat::All must not wrap to the first station.
         player.next();
         assert_eq!(player.state().current_station, None);
+    }
+
+    #[test]
+    fn pause_und_resume_wirken_im_radio_modus() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let stations = vec![station_a.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+        assert!(player.state().playing);
+
+        player.pause();
+        assert!(!lock(&state).playing);
+        assert!(lock(&state).paused);
+        let snapshot = player.state();
+        assert!(!snapshot.playing);
+        assert_eq!(
+            snapshot.current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
+
+        player.resume();
+        assert!(lock(&state).playing);
+        assert!(!lock(&state).paused);
+        assert!(player.state().playing);
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
+    }
+
+    #[test]
+    fn toggle_wechselt_im_radio_modus() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let stations = vec![station_a.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+        assert!(player.state().playing);
+
+        player.toggle();
+        assert!(!lock(&state).playing);
+        assert!(lock(&state).paused);
+        assert!(!player.state().playing);
+
+        player.toggle();
+        assert!(lock(&state).playing);
+        assert!(!lock(&state).paused);
+        assert!(player.state().playing);
+        assert_eq!(
+            player.state().current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
     }
 }
