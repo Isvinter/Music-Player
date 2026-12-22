@@ -499,16 +499,20 @@ pub fn show_volume_column(
                 )
             })
             .inner;
-        ui.put(
-            header_rect,
-            egui::Label::new(
-                egui::RichText::new(VOLUME_LABEL)
-                    .strong()
-                    .size(VOLUME_LABEL_FONT_SIZE)
-                    .color(VOLUME_LABEL_COLOR),
-            )
-            .extend()
-            .halign(egui::Align::Center),
+        // Paint the header label directly instead of `ui.put` with a
+        // Label widget: "Lautstärke" at 16 px is wider than the 72 px
+        // column, so a Label would grow this column's `min_rect` past
+        // the reserved width, and the right Panel would store the
+        // grown Frame rect and widen by that overflow every frame.
+        // Painter text does not affect the layout. (`.strong()` is
+        // colour-only in egui 0.38, already covered by the explicit
+        // `VOLUME_LABEL_COLOR`.)
+        ui.painter().text(
+            header_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            VOLUME_LABEL,
+            egui::FontId::proportional(VOLUME_LABEL_FONT_SIZE),
+            VOLUME_LABEL_COLOR,
         );
         (slider_response, label_response)
     })

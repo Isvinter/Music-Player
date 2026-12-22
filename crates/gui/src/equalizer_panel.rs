@@ -391,7 +391,10 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
     );
     ui.horizontal(|ui| {
         ui.label("Name:");
-        ui.text_edit_singleline(&mut app.new_preset_name);
+        // Explicit width: the default `spacing.text_edit_width`
+        // (280 px) plus label and button overflows the panel at
+        // `min_size`, and the right Panel would widen to fit it.
+        ui.add(egui::TextEdit::singleline(&mut app.new_preset_name).desired_width(140.0));
         if ui.button("Speichern").clicked() {
             match save_user_preset(&mut app.preset_store, &app.new_preset_name, app.eq.gains_db) {
                 Ok(name) => {
@@ -415,7 +418,7 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
         .filter(|name| is_user_preset(&app.preset_store, name));
     ui.horizontal(|ui| {
         ui.label("Umbenennen:");
-        ui.text_edit_singleline(&mut app.rename_preset_name);
+        ui.add(egui::TextEdit::singleline(&mut app.rename_preset_name).desired_width(140.0));
         if ui
             .add_enabled(selected_user.is_some(), egui::Button::new("Umbenennen"))
             .clicked()

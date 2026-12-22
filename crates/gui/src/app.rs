@@ -549,7 +549,11 @@ impl App {
             });
     }
 
-    fn show_right_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
+    fn show_right_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &PlayerState,
+    ) -> egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<()>> {
         egui::Panel::right("right")
             .resizable(true)
             // The slider row distributes its width over the ten EQ
@@ -567,8 +571,8 @@ impl App {
                         ui.separator();
                         ui.add_space(8.0);
                         settings_panel::show(ui, self, state);
-                    });
-            });
+                    })
+            })
     }
 
     fn show_bottom_panel(&mut self, ui: &mut egui::Ui, state: &PlayerState) {
@@ -913,6 +917,38 @@ mod tests {
         let state = app.player.state();
         assert!(state.current_station.is_none());
         assert!(state.current_track.is_none());
+    }
+
+    #[test]
+    fn rechtes_panel_waechst_nicht_pro_frame() {
+        let ctx = egui::Context::default();
+        super::apply_theme(&ctx);
+        let mut app = App::new();
+        app.player = Player::new(NullEngine);
+        let mut widths = Vec::new();
+        for _ in 0..5 {
+            let state = app.player.state();
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_max(
+                        egui::pos2(0.0, 0.0),
+                        egui::pos2(1150.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = app.show_right_panel(ui, &state);
+                    widths.push(response.response.rect.width());
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            widths
+                .windows(2)
+                .all(|pair| (pair[1] - pair[0]).abs() < 0.5),
+            "right panel must not drift: {widths:?}"
+        );
     }
 
     #[test]
