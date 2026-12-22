@@ -12,4 +12,5 @@ pub mod player;
 pub mod playlist;
 pub mod presets;
 pub mod queue;
+pub mod radio;
 pub mod track;
