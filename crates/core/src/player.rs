@@ -503,7 +503,7 @@ impl Player {
             is_radio,
             connecting: is_radio && self.engine.is_connecting(),
             reconnecting: is_radio && self.engine.is_reconnecting(),
-            position_secs: if has_track {
+            position_secs: if has_track || is_radio {
                 self.engine.position()
             } else {
                 0.0
@@ -1640,6 +1640,26 @@ mod tests {
         let snapshot = player.state();
         assert!(snapshot.connecting);
         assert!(snapshot.reconnecting);
+    }
+
+    #[test]
+    fn state_spiegelt_position_im_radio_modus() {
+        let station_a = station("Sender A", "http://example.com/a.mp3");
+        let stations = vec![station_a.clone()];
+
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play_station(&station_a, &stations);
+        lock(&state).position = 47.5;
+
+        let snapshot = player.state();
+        assert_eq!(
+            snapshot.current_station.as_ref().map(|s| s.id),
+            Some(station_a.id)
+        );
+        assert!(snapshot.is_radio);
+        assert_eq!(snapshot.position_secs, 47.5);
+        assert_eq!(snapshot.duration_secs, None);
     }
 
     #[test]

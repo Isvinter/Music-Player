@@ -13,15 +13,19 @@ use core::queue::Repeat;
 use eframe::egui;
 use eframe::egui::NumExt;
 
-use crate::app::App;
+use crate::app::{App, BottomView};
 
 /// Which transport controls are usable for the current state.
 ///
 /// `play` starts the selected playlist (or, in the radio view, the
 /// selected station) when nothing is loaded yet, so it is enabled
-/// whenever a track or station is loaded or the selected playlist has
-/// tracks. Previous/next need a loaded track or station; seek needs a
-/// track with a duration. In radio mode shuffle and repeat are off.
+/// whenever a track or station is loaded or the visible view has a
+/// target: the selected playlist in the Playlists view, a valid
+/// selected station in the Radios view. A non-empty playlist must not
+/// enable the transport in the Radios view, where starting would
+/// silently do nothing. Previous/next need a loaded track or station;
+/// seek needs a track with a duration. In radio mode shuffle and
+/// repeat are off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransportEnabled {
     pub play_pause: bool,
@@ -37,11 +41,17 @@ impl TransportEnabled {
     pub fn for_state(
         state: &PlayerState,
         selected_has_tracks: bool,
+        selected_has_radio: bool,
         has_duration: bool,
         is_radio: bool,
+        bottom_view: BottomView,
     ) -> Self {
         let has_track = state.current_track.is_some();
-        let any_target = has_track || is_radio || selected_has_tracks;
+        let view_target = match bottom_view {
+            BottomView::Playlists => selected_has_tracks,
+            BottomView::Radios => selected_has_radio,
+        };
+        let any_target = has_track || is_radio || view_target;
         TransportEnabled {
             play_pause: any_target,
             previous: has_track || is_radio,
@@ -60,6 +70,11 @@ pub fn selected_has_tracks(playlists: &[core::playlist::Playlist], selected: usi
     playlists
         .get(selected)
         .is_some_and(|playlist| !playlist.tracks.is_empty())
+}
+
+/// Whether a radio station exists at `selected`.
+pub fn selected_has_radio(radios: &[core::radio::RadioStation], selected: usize) -> bool {
+    radios.get(selected).is_some()
 }
 
 /// Formats `secs` as `m:ss` (or `h:mm:ss` at one hour and above).
@@ -186,8 +201,10 @@ fn enabled_for(app: &App, state: &PlayerState) -> TransportEnabled {
     TransportEnabled::for_state(
         state,
         selected_has_tracks(&app.playlists, app.selected),
+        selected_has_radio(&app.radios, app.selected_radio),
         state.duration_secs.is_some_and(|duration| duration > 0.0),
         state.is_radio,
+        app.bottom_view,
     )
 }
 
@@ -539,7 +556,14 @@ mod tests {
 
     #[test]
     fn transport_ist_ohne_playlist_und_titel_deaktiviert() {
-        let enabled = TransportEnabled::for_state(&empty_state(), false, false, false);
+        let enabled = TransportEnabled::for_state(
+            &empty_state(),
+            false,
+            false,
+            false,
+            false,
+            BottomView::Playlists,
+        );
         assert!(!enabled.play_pause);
         assert!(!enabled.previous);
         assert!(!enabled.next);
@@ -551,7 +575,14 @@ mod tests {
 
     #[test]
     fn transport_mit_playlist_startet_aber_navigiert_noch_nicht() {
-        let enabled = TransportEnabled::for_state(&empty_state(), true, false, false);
+        let enabled = TransportEnabled::for_state(
+            &empty_state(),
+            true,
+            false,
+            false,
+            false,
+            BottomView::Playlists,
+        );
         assert!(enabled.play_pause);
         assert!(enabled.volume);
         assert!(enabled.shuffle);
@@ -568,8 +599,61 @@ mod tests {
             std::path::Path::new("/music/Song.mp3"),
         ));
         state.duration_secs = Some(180.0);
-        let enabled = TransportEnabled::for_state(&state, false, true, false);
+        let enabled =
+            TransportEnabled::for_state(&state, false, false, true, false, BottomView::Playlists);
         assert!(enabled.previous && enabled.next && enabled.seek && enabled.play_pause);
+    }
+
+    #[test]
+    fn transport_in_radio_ansicht_ohne_gueltigen_sender_ignoriert_playlist() {
+        // A non-empty selected playlist must not enable the transport in
+        // the Radios view when no valid station is selected:
+        // `play_selected_source` would take the Radios branch and do
+        // nothing.
+        let enabled = TransportEnabled::for_state(
+            &empty_state(),
+            true,
+            false,
+            false,
+            false,
+            BottomView::Radios,
+        );
+        assert!(!enabled.play_pause);
+        assert!(!enabled.previous);
+        assert!(!enabled.next);
+        assert!(!enabled.seek);
+        assert!(!enabled.volume);
+        assert!(!enabled.shuffle);
+        assert!(!enabled.repeat);
+    }
+
+    #[test]
+    fn transport_in_radio_ansicht_mit_gueltigem_sender_aktiviert_play_ohne_playlist() {
+        let enabled = TransportEnabled::for_state(
+            &empty_state(),
+            false,
+            true,
+            false,
+            false,
+            BottomView::Radios,
+        );
+        assert!(enabled.play_pause);
+        assert!(enabled.volume);
+        assert!(!enabled.previous);
+        assert!(!enabled.next);
+        assert!(!enabled.seek);
+    }
+
+    #[test]
+    fn selected_has_radio_prueft_auswahl() {
+        let radios = vec![core::radio::RadioStation::new(
+            "Sender".to_owned(),
+            "http://x/s.mp3".to_owned(),
+            None,
+        )];
+        assert!(selected_has_radio(&radios, 0));
+        assert!(!selected_has_radio(&radios, 99));
+        assert!(!selected_has_radio(&[], 0));
     }
 
     #[test]
@@ -581,7 +665,8 @@ mod tests {
             None,
         ));
         state.is_radio = true;
-        let enabled = TransportEnabled::for_state(&state, false, false, true);
+        let enabled =
+            TransportEnabled::for_state(&state, false, false, false, true, BottomView::Radios);
         assert!(enabled.previous && enabled.next && enabled.play_pause);
         assert!(!enabled.shuffle && !enabled.repeat && !enabled.seek);
     }
