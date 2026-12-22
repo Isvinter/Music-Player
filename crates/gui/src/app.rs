@@ -577,7 +577,12 @@ impl App {
             .default_size(380.0)
             .min_size(140.0)
             .show(ui, |ui| {
+                // Segmented tabs: selected = amber fill with dark text,
+                // unselected = raised outline with muted text, so the
+                // two tabs read as one control, not two free buttons.
+                let tab_width = ui.available_width();
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let playlists_selected = self.bottom_view == BottomView::Playlists;
                     if ui
                         .add(
@@ -586,7 +591,7 @@ impl App {
                                 egui::RichText::new("Playlists").color(if playlists_selected {
                                     theme::ACCENT_TEXT
                                 } else {
-                                    theme::TEXT_PRIMARY
+                                    theme::TEXT_SECONDARY
                                 }),
                             )
                             .min_size(egui::vec2(120.0, theme::BUTTON_HEIGHT))
@@ -595,7 +600,15 @@ impl App {
                                 theme::ACCENT
                             } else {
                                 theme::SURFACE
-                            }),
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if playlists_selected {
+                                    theme::ACCENT
+                                } else {
+                                    theme::BORDER_STRONG
+                                },
+                            )),
                         )
                         .clicked()
                     {
@@ -609,7 +622,7 @@ impl App {
                                 egui::RichText::new("Radiosender").color(if radios_selected {
                                     theme::ACCENT_TEXT
                                 } else {
-                                    theme::TEXT_PRIMARY
+                                    theme::TEXT_SECONDARY
                                 }),
                             )
                             .min_size(egui::vec2(120.0, theme::BUTTON_HEIGHT))
@@ -618,13 +631,31 @@ impl App {
                                 theme::ACCENT
                             } else {
                                 theme::SURFACE
-                            }),
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if radios_selected {
+                                    theme::ACCENT
+                                } else {
+                                    theme::BORDER_STRONG
+                                },
+                            )),
                         )
                         .clicked()
                     {
                         self.bottom_view = BottomView::Radios;
                     }
                 });
+                // Common amber line under both tabs (as in the mockup),
+                // spanning the full panel width.
+                let (line_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(tab_width, 2.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    line_rect,
+                    egui::CornerRadius::same(theme::RADIUS_SM as u8),
+                    theme::ACCENT,
+                );
+                ui.add_space(4.0);
                 match self.bottom_view {
                     BottomView::Playlists => playlist_panel::show(ui, self, state),
                     BottomView::Radios => radio_panel::show(ui, self, state),

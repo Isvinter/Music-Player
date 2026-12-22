@@ -228,11 +228,14 @@ struct ColumnWidths {
     remove: f32,
 }
 
-fn column_widths(available: f32) -> ColumnWidths {
+fn column_widths(available: f32, spacing_x: f32) -> ColumnWidths {
     let fixed = GRIP_WIDTH + ARTIST_WIDTH + ALBUM_WIDTH + DURATION_WIDTH + REMOVE_WIDTH;
+    // Reserve the five inter-cell gaps and the row Frame's 4+4 px
+    // inner margins, so the ✕ column is not clipped by the
+    // `ScrollArea` viewport.
     ColumnWidths {
         grip: GRIP_WIDTH,
-        title: (available - fixed).max(80.0),
+        title: (available - fixed - 5.0 * spacing_x - 8.0).max(80.0),
         artist: ARTIST_WIDTH,
         album: ALBUM_WIDTH,
         duration: DURATION_WIDTH,
@@ -717,7 +720,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     app.selection
         .retain_valid(app.playlists[selected_index].tracks.len());
 
-    let widths = column_widths(ui.available_width());
+    let widths = column_widths(ui.available_width(), ui.spacing().item_spacing.x);
     show_header(ui, widths);
 
     let total = app.playlists[selected_index].tracks.len();
@@ -866,9 +869,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
 
                             let remove_response = fixed_cell(ui, widths.remove, |ui| {
                                 ui.add(
-                                    egui::Button::new("✕")
-                                        .small()
-                                        .corner_radius(theme::RADIUS_SM),
+                                    egui::Button::new(
+                                        egui::RichText::new("✕").color(theme::TEXT_PRIMARY),
+                                    )
+                                    .fill(theme::SURFACE)
+                                    .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                                    .min_size(egui::vec2(28.0, 24.0))
+                                    .corner_radius(theme::RADIUS_SM),
                                 )
                             });
 
@@ -1061,6 +1068,23 @@ mod tests {
             "Neue Playlist 3"
         );
         assert_eq!(unique_playlist_name(&[], "Favoriten"), "Favoriten");
+    }
+
+    #[test]
+    fn spaltenbreiten_lassen_abstand_und_frame_rand_fuer_die_loeschspalte() {
+        let widths = column_widths(1000.0, 10.0);
+        let total = widths.grip
+            + widths.title
+            + widths.artist
+            + widths.album
+            + widths.duration
+            + widths.remove
+            + 5.0 * 10.0
+            + 8.0;
+        assert!(
+            (total - 1000.0).abs() < 0.01,
+            "✕-Spalte muss ins Panel passen: {total}"
+        );
     }
 
     #[test]

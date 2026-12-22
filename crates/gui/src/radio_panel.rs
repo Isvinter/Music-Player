@@ -25,6 +25,10 @@ const REMOVE_WIDTH: f32 = 36.0;
 /// list, so `name_width` computed outside the `ScrollArea` also
 /// fits its inner viewport when the list scrolls.
 const SCROLLBAR_ALLOWANCE: f32 = 12.0;
+/// Inner horizontal margins of a row `Frame` (`Margin::symmetric(4, 0)`),
+/// reserved in `name_width` so the ✕ column is not clipped by the
+/// `ScrollArea` viewport.
+const FRAME_MARGIN_ALLOWANCE: f32 = 8.0;
 
 fn or_dash(value: &Option<String>) -> String {
     value
@@ -270,6 +274,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     let spacing = ui.spacing().item_spacing.x;
     let name_width = (ui.available_width()
         - SCROLLBAR_ALLOWANCE
+        - FRAME_MARGIN_ALLOWANCE
         - GENRE_WIDTH
         - URL_WIDTH
         - REMOVE_WIDTH
@@ -320,9 +325,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                         );
                         let remove_response = ui
                             .add(
-                                egui::Button::new("✕")
-                                    .small()
-                                    .corner_radius(theme::RADIUS_SM),
+                                egui::Button::new(
+                                    egui::RichText::new("✕").color(theme::TEXT_PRIMARY),
+                                )
+                                .fill(theme::SURFACE)
+                                .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                                .min_size(egui::vec2(28.0, 24.0))
+                                .corner_radius(theme::RADIUS_SM),
                             )
                             .on_hover_text("Löschen");
                         let clicked = name_response.clicked()
