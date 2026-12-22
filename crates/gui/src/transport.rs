@@ -405,16 +405,18 @@ pub fn show_volume_column(
     ui.vertical(|ui| {
         // Header row of fixed height (the EQ bands reserve the same
         // height, empty), so the slider starts at the same top as
-        // every EQ slider. The label is centred in it and styled
-        // like the playing track's title, so it reads as the master
-        // volume, not as one more EQ band. Reserve the row with
-        // `allocate_space` and paint the label into it only after the
-        // slider below: "Lautstärke" at 16 px is a few px wider than
-        // the column, so a wrapping label would take two lines and a
-        // non-wrapping one would widen the column's used rect and
-        // shift the slider — either way the tops/centre would drift
-        // from the EQ bands. `put` into the reserved rect keeps the
-        // single-line, full label without touching the layout.
+        // every EQ slider. The label is centred in it with
+        // `Label::halign(Align::Center)` and styled like the playing
+        // track's title, so it reads as the master volume, not as one
+        // more EQ band. Reserve the row with `allocate_space` and
+        // paint the label into it only after the slider below:
+        // "Lautstärke" at 16 px is a few px wider than the column, so
+        // a wrapping label would take two lines and a non-wrapping
+        // one would widen the column's used rect and shift the
+        // slider — either way the tops/centre would drift from the
+        // EQ bands. `put` into the reserved rect keeps the full label
+        // without touching the layout; `Label::extend` only keeps it
+        // on a single line, it does not centre it.
         let header_rect =
             egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, VOLUME_HEADER_HEIGHT));
         ui.allocate_space(egui::vec2(width, VOLUME_HEADER_HEIGHT));
@@ -505,7 +507,8 @@ pub fn show_volume_column(
                     .size(VOLUME_LABEL_FONT_SIZE)
                     .color(VOLUME_LABEL_COLOR),
             )
-            .extend(),
+            .extend()
+            .halign(egui::Align::Center),
         );
         (slider_response, label_response)
     })

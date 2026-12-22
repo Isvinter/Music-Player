@@ -21,6 +21,10 @@ const ROW_HEIGHT: f32 = crate::theme::ROW_HEIGHT;
 const GENRE_WIDTH: f32 = 160.0;
 const URL_WIDTH: f32 = 360.0;
 const REMOVE_WIDTH: f32 = 36.0;
+/// Allowance reserved for the vertical scrollbar of the station
+/// list, so `name_width` computed outside the `ScrollArea` also
+/// fits its inner viewport when the list scrolls.
+const SCROLLBAR_ALLOWANCE: f32 = 12.0;
 
 fn or_dash(value: &Option<String>) -> String {
     value
@@ -264,8 +268,13 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
 
     let current_id = state.current_station.as_ref().map(|station| station.id);
     let spacing = ui.spacing().item_spacing.x;
-    let name_width =
-        (ui.available_width() - GENRE_WIDTH - URL_WIDTH - REMOVE_WIDTH - 3.0 * spacing).max(80.0);
+    let name_width = (ui.available_width()
+        - SCROLLBAR_ALLOWANCE
+        - GENRE_WIDTH
+        - URL_WIDTH
+        - REMOVE_WIDTH
+        - 3.0 * spacing)
+        .max(80.0);
     show_header(ui, name_width);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])

@@ -797,6 +797,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn apply_theme_pins_body_text_to_font_body() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).text_styles[&egui::TextStyle::Body].size,
+            theme::FONT_BODY
+        );
+    }
+
+    #[test]
     fn visualizer_hoehe_reserviert_seek_steuerung_und_meldung() {
         // 170 px Panel: 8 (Abstand) + 18 (Meldung) + 4 + 28 (Seek)
         // + 4 + 36 (Steuerung) = 98 px Reserve, Rest für Visualisierung.
