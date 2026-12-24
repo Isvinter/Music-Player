@@ -1,6 +1,7 @@
 # iOS-App — Design
 
-**Status:** Freigegeben am 2026-12-24. Etappen 1 und 2 sind umgesetzt.
+**Status:** Freigegeben am 2026-12-24. Etappen 1 bis 5 sind
+umgesetzt; die Tests von Hand am iPhone stehen noch aus.
 **Betroffen:** `crates/core` (Anpassungen), neues Crate `crates/ffi`,
 neues Xcode-Projekt unter `ios/`. Die Desktop-App bleibt funktionsgleich.
 
