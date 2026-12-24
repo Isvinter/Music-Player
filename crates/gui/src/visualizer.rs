@@ -3,7 +3,7 @@
 //! The snapshot from [`core::player::Player::spectrum_snapshot`] (1024
 //! normalized values, bin 0 = DC) is aggregated into the configured
 //! number of bars — 16, 32 or 64, see
-//! [`crate::settings_panel::VISUALIZER_BAR_CHOICES`] — with a
+//! [`core::settings::VISUALIZER_BAR_CHOICES`] — with a
 //! logarithmic frequency distribution: each bar covers the maximum of
 //! the FFT bins assigned to it, so low frequencies get narrow bin
 //! ranges and high frequencies wide ones. Bars are drawn flat
