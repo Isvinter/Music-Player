@@ -170,6 +170,10 @@ impl PlaybackEngine for NullEngine {
         false
     }
 
+    fn is_paused(&self) -> bool {
+        true
+    }
+
     fn is_finished(&self) -> bool {
         false
     }
