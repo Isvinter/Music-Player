@@ -24,6 +24,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -349,6 +350,8 @@ struct OutputProcessor {
     device_channels: u16,
     resampler: Option<LinearResampler>,
     analyzer: SpectrumAnalyzer,
+    /// Whether the FFT runs; shared with [`PlayerOutput`].
+    spectrum_enabled: Arc<AtomicBool>,
 }
 
 impl OutputProcessor {
@@ -367,6 +370,7 @@ impl OutputProcessor {
             device_channels,
             resampler: None,
             analyzer: SpectrumAnalyzer::new(),
+            spectrum_enabled: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -439,7 +443,12 @@ impl OutputProcessor {
             let Ok(mut dsp) = self.dsp.lock() else {
                 return;
             };
-            process_and_tap(&mut processed, &mut dsp, &mut self.analyzer)
+            if self.spectrum_enabled.load(Ordering::Relaxed) {
+                process_and_tap(&mut processed, &mut dsp, &mut self.analyzer)
+            } else {
+                dsp.process(&mut processed);
+                None
+            }
         };
         if let Some(spectrum) = spectrum {
             if let Ok(mut snapshot) = self.snapshot.lock() {
@@ -461,6 +470,7 @@ fn build_stream(
     device: &Device,
     config: &StreamConfig,
     processor: Arc<Mutex<OutputProcessor>>,
+    failed: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::Error> {
     device.build_output_stream::<f32, _, _>(
         *config,
@@ -471,7 +481,15 @@ fn build_stream(
                 output.fill(0.0);
             }
         },
-        |error| eprintln!("mp3_player: cpal stream error: {error}"),
+        move |error| {
+            eprintln!("mp3_player: cpal stream error: {error}");
+            if matches!(
+                error.kind(),
+                cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable
+            ) {
+                failed.store(true, Ordering::SeqCst);
+            }
+        },
         None,
     )
 }
@@ -480,9 +498,15 @@ fn build_stream(
 /// and FFT tap. Keeping it alive keeps the stream playing; dropping
 /// it stops the stream.
 pub struct PlayerOutput {
-    // Kept alive only: dropping the stream stops playback.
-    #[allow(dead_code)]
+    /// Dropping the stream stops playback; `None` after a failed rebuild.
     stream: Option<Stream>,
+    processor: Arc<Mutex<OutputProcessor>>,
+    /// Set by the stream's error callback when it needs a rebuild.
+    failed: Arc<AtomicBool>,
+    suspended: bool,
+    spectrum_enabled: Arc<AtomicBool>,
+    /// Sample rate and channels asked for at start, preferred on rebuild.
+    requested: (u32, u16),
     dsp: Arc<Mutex<DspState>>,
     snapshot: Arc<Mutex<Vec<f32>>>,
     source: SharedSource,
@@ -524,28 +548,55 @@ impl PlayerOutput {
                 "sample rate and channel count must be non-zero",
             ));
         }
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no default output device"))?;
+        let mut output = PlayerOutput::closed(sample_rate, channels, source);
+        output.rebuild()?;
+        Ok(output)
+    }
 
+    /// An output without a stream.
+    fn closed(sample_rate: u32, channels: u16, source: SharedSource) -> PlayerOutput {
         let dsp = Arc::new(Mutex::new(DspState::new(sample_rate)));
         let snapshot = Arc::new(Mutex::new(vec![0.0_f32; SPECTRUM_BINS]));
-        let processor = Arc::new(Mutex::new(OutputProcessor::new(
+        let processor = OutputProcessor::new(
             sample_rate,
             channels,
             Arc::clone(&source),
             Arc::clone(&dsp),
             Arc::clone(&snapshot),
-        )));
+        );
+        PlayerOutput {
+            stream: None,
+            spectrum_enabled: Arc::clone(&processor.spectrum_enabled),
+            processor: Arc::new(Mutex::new(processor)),
+            failed: Arc::new(AtomicBool::new(false)),
+            suspended: false,
+            requested: (sample_rate, channels),
+            dsp,
+            snapshot,
+            source,
+            sample_rate,
+            channels,
+        }
+    }
 
-        let mut config = StreamConfig {
+    /// Opens a new stream on the current default device, replacing the old
+    /// one. Source, volume and equalizer carry over.
+    pub fn rebuild(&mut self) -> io::Result<()> {
+        // Close the old stream first; its late errors must not count
+        // against the new one.
+        self.stream = None;
+        self.failed = Arc::new(AtomicBool::new(false));
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no default output device"))?;
+
+        let (sample_rate, channels) = self.requested;
+        let requested = StreamConfig {
             channels,
             sample_rate,
             buffer_size: BufferSize::Default,
         };
-        let stream = match build_stream(&device, &config, Arc::clone(&processor)) {
-            Ok(stream) => stream,
+        let stream = match self.open(&device, &requested) {
             Err(error) if error.kind() == cpal::ErrorKind::UnsupportedConfig => {
                 let default = device.default_output_config().map_err(to_io_error)?;
                 if default.sample_format() != SampleFormat::F32 {
@@ -554,27 +605,61 @@ impl PlayerOutput {
                         "default output config is not Float32",
                     ));
                 }
-                config = default.config();
-                if let Ok(mut processor) = processor.lock() {
-                    processor.set_device_format(config.sample_rate, config.channels);
-                }
-                if let Ok(mut dsp) = dsp.lock() {
-                    dsp.retune(config.sample_rate);
-                }
-                build_stream(&device, &config, Arc::clone(&processor)).map_err(to_io_error)?
+                self.open(&device, &default.config())
             }
-            Err(error) => return Err(to_io_error(error)),
-        };
+            result => result,
+        }
+        .map_err(to_io_error)?;
         stream.play().map_err(to_io_error)?;
+        self.stream = Some(stream);
+        self.suspended = false;
+        Ok(())
+    }
 
-        Ok(PlayerOutput {
-            stream: Some(stream),
-            dsp,
-            snapshot,
-            source,
-            sample_rate: config.sample_rate,
-            channels: config.channels,
-        })
+    /// Builds a stopped stream for `config` and adapts the DSP to it.
+    fn open(&mut self, device: &Device, config: &StreamConfig) -> Result<Stream, cpal::Error> {
+        self.sample_rate = config.sample_rate;
+        self.channels = config.channels;
+        if let Ok(mut processor) = self.processor.lock() {
+            processor.set_device_format(config.sample_rate, config.channels);
+        }
+        if let Ok(mut dsp) = self.dsp.lock() {
+            if dsp.equalizer.sample_rate != config.sample_rate {
+                dsp.retune(config.sample_rate);
+            }
+        }
+        build_stream(
+            device,
+            config,
+            Arc::clone(&self.processor),
+            Arc::clone(&self.failed),
+        )
+    }
+
+    /// Whether the stream was lost and needs [`PlayerOutput::rebuild`].
+    /// Consumes the flag.
+    pub fn take_failure(&self) -> bool {
+        self.failed.swap(false, Ordering::SeqCst)
+    }
+
+    /// Stops the stream to save power until [`PlayerOutput::wake`].
+    pub fn suspend(&mut self) {
+        if let Some(stream) = &self.stream {
+            self.suspended = stream.pause().is_ok();
+        }
+    }
+
+    /// Restarts a suspended stream. If that fails, the output counts as
+    /// lost, see [`PlayerOutput::take_failure`].
+    pub fn wake(&mut self) {
+        if !std::mem::take(&mut self.suspended) {
+            return;
+        }
+        if let Some(stream) = &self.stream {
+            if stream.play().is_err() {
+                self.failed.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Attaches a source owned solely by the output. Prefer
@@ -649,6 +734,16 @@ impl PlayerOutput {
         )
     }
 
+    /// Switches the FFT on or off. While off, the spectrum is all zero.
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.spectrum_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            if let Ok(mut snapshot) = self.snapshot.lock() {
+                snapshot.fill(0.0);
+            }
+        }
+    }
+
     /// Actual sample rate of the stream (may differ from the requested
     /// rate when `start` fell back to the device default).
     pub fn sample_rate(&self) -> u32 {
@@ -662,14 +757,7 @@ impl PlayerOutput {
 
     #[cfg(test)]
     fn without_stream(sample_rate: u32, channels: u16) -> PlayerOutput {
-        PlayerOutput {
-            stream: None,
-            dsp: Arc::new(Mutex::new(DspState::new(sample_rate))),
-            snapshot: Arc::new(Mutex::new(vec![0.0_f32; SPECTRUM_BINS])),
-            source: Arc::new(Mutex::new(None)),
-            sample_rate,
-            channels,
-        }
+        PlayerOutput::closed(sample_rate, channels, Arc::new(Mutex::new(None)))
     }
 }
 
@@ -1130,5 +1218,26 @@ mod tests {
         assert!(level(12.0, 62.0) > 0.75);
         // The other frequencies keep their level.
         assert!((0.19..0.21).contains(&level(12.0, 4000.0)));
+    }
+
+    #[test]
+    fn abgeschaltetes_spektrum_rechnet_nicht_und_ist_leer() {
+        let output = PlayerOutput::without_stream(48_000, 2);
+        output.snapshot.lock().unwrap().fill(0.5);
+        output.set_spectrum_enabled(false);
+        assert!(output.spectrum_snapshot().iter().all(|bin| *bin == 0.0));
+    }
+
+    #[test]
+    fn rebuild_oeffnet_den_strom_neu_wenn_geraet_verfuegbar() {
+        let Ok(mut output) = PlayerOutput::start(44_100, 2) else {
+            return;
+        };
+        output.set_volume(0.5);
+        output.suspend();
+        output.rebuild().expect("the device was available before");
+        assert!(output.sample_rate() > 0);
+        assert_eq!(output.volume(), 0.5);
+        assert!(!output.take_failure());
     }
 }
