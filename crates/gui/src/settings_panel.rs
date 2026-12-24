@@ -13,10 +13,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use core::presets::PresetStore;
+use core::storage::set_aside;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
+use crate::columns;
 use crate::heading;
 use crate::theme;
 
@@ -24,14 +26,20 @@ use crate::theme;
 pub const VISUALIZER_BAR_CHOICES: [usize; 3] = [16, 32, 64];
 
 /// On-disk settings snapshot: visualizer options, volume memory and the
-/// user EQ presets (with their default).
+/// user EQ presets (with their default). Missing fields take their
+/// default, so files written by older versions stay valid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub visualizer_bars: usize,
     pub visualizer_gradient: bool,
     pub remember_volume: bool,
     pub volume: f32,
     pub preset_store: PresetStore,
+    /// Widths of the playlist columns artist, album and duration.
+    pub playlist_columns: [f32; 3],
+    /// Widths of the radio columns genre and URL.
+    pub radio_columns: [f32; 2],
 }
 
 impl Default for Settings {
@@ -42,6 +50,8 @@ impl Default for Settings {
             remember_volume: false,
             volume: 1.0,
             preset_store: PresetStore::default(),
+            playlist_columns: [190.0, 190.0, 64.0],
+            radio_columns: [160.0, 360.0],
         }
     }
 }
@@ -59,6 +69,9 @@ impl Settings {
         } else {
             1.0
         };
+        let defaults = Settings::default();
+        columns::sanitize(&mut self.playlist_columns, &defaults.playlist_columns);
+        columns::sanitize(&mut self.radio_columns, &defaults.radio_columns);
         self
     }
 }
@@ -119,15 +132,22 @@ impl SettingsStore {
 
     /// Loads the settings. A missing file is not an error and yields the
     /// defaults; invalid JSON yields [`StoreError::Corrupt`]. Loaded
-    /// values are normalized (see [`Settings::normalized`]).
+    /// values are normalized (see [`Settings::normalized`]). A file that
+    /// cannot be loaded is kept as `<file>.corrupt`.
     pub fn load(&self) -> Result<Settings, StoreError> {
         let contents = match std::fs::read(&self.path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
-            Err(error) => return Err(StoreError::from(error)),
+            Err(error) => {
+                set_aside(&self.path);
+                return Err(StoreError::from(error));
+            }
         };
         Ok(serde_json::from_slice::<Settings>(&contents)
-            .map_err(|_| StoreError::Corrupt)?
+            .map_err(|_| {
+                set_aside(&self.path);
+                StoreError::Corrupt
+            })?
             .normalized())
     }
 
@@ -315,6 +335,7 @@ mod tests {
                 }],
                 default_name: Some("Mein".to_owned()),
             },
+            ..Settings::default()
         }
     }
 
@@ -389,6 +410,60 @@ mod tests {
             store.load().expect("load should succeed"),
             settings,
             "user presets and default must survive the file round trip"
+        );
+    }
+
+    #[test]
+    fn fehlende_felder_verwerfen_die_einstellungen_nicht() {
+        let dir = temp_dir();
+        let path = dir.path.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"volume":0.4,"preset_store":{"user_presets":[{"name":"Mein","gains_db":[1,0,0,0,0,0,0,0,0,0]}]}}"#,
+        )
+        .expect("fixture should be writable");
+
+        let loaded = SettingsStore::new(&path).load().expect("old file loads");
+
+        assert_eq!(loaded.volume, 0.4);
+        assert_eq!(loaded.visualizer_bars, 32);
+        assert_eq!(loaded.preset_store.user_presets[0].name, "Mein");
+    }
+
+    #[test]
+    fn korrupte_einstellungen_bleiben_nach_speichern_erhalten() {
+        let dir = temp_dir();
+        let path = dir.path.join("settings.json");
+        std::fs::write(&path, "{ broken").expect("fixture should be writable");
+        let store = SettingsStore::new(&path);
+        assert!(store.load().is_err());
+        store.save(&Settings::default()).expect("save");
+
+        let kept = std::fs::read_dir(&dir.path)
+            .expect("dir")
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .any(|text| text == "{ broken");
+        assert!(kept, "the corrupt file must survive as a backup");
+    }
+
+    #[test]
+    fn spaltenbreiten_ueberstehen_neustart_und_defekte_werte() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.path.join("settings.json"));
+        let mut settings = Settings {
+            playlist_columns: [250.0, 120.0, 70.0],
+            radio_columns: [90.0, 300.0],
+            ..Settings::default()
+        };
+        store.save(&settings).expect("save");
+        assert_eq!(store.load().expect("load"), settings);
+
+        settings.radio_columns = [-1.0, 300.0];
+        store.save(&settings).expect("save");
+        let loaded = store.load().expect("load");
+        assert_eq!(
+            loaded.radio_columns,
+            [Settings::default().radio_columns[0], 300.0]
         );
     }
 }

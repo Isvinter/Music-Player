@@ -170,6 +170,10 @@ impl PlaybackEngine for NullEngine {
         false
     }
 
+    fn is_paused(&self) -> bool {
+        true
+    }
+
     fn is_finished(&self) -> bool {
         false
     }
@@ -250,6 +254,10 @@ pub struct App {
     pub settings_store: SettingsStore,
     /// Whether the last volume should be restored at startup.
     pub remember_volume: bool,
+    /// Column widths of the playlist (artist, album, duration) and the
+    /// radio list (genre, URL); persisted in the settings.
+    pub playlist_columns: [f32; 3],
+    pub radio_columns: [f32; 2],
     /// Last volume forwarded via [`App::set_volume`]; persisted when
     /// `remember_volume` is on.
     pub last_volume: f32,
@@ -280,7 +288,7 @@ impl App {
             Ok(playlists) => (playlists, None),
             Err(core::playlist::StoreError::Corrupt) => (
                 Vec::new(),
-                Some("Playlist-Datei ist beschädigt – Playlists wurden nicht geladen.".to_owned()),
+                Some("Playlist-Datei ist beschädigt – Playlists wurden nicht geladen, Sicherung liegt als playlists.json.corrupt vor.".to_owned()),
             ),
             Err(core::playlist::StoreError::Io(error)) => (
                 Vec::new(),
@@ -296,7 +304,7 @@ impl App {
             Err(core::radio::StoreError::Corrupt) => (
                 Vec::new(),
                 Some(
-                    "Radiosender-Datei ist beschädigt – Radiosender wurden nicht geladen."
+                    "Radiosender-Datei ist beschädigt – Radiosender wurden nicht geladen, Sicherung liegt als radios.json.corrupt vor."
                         .to_owned(),
                 ),
             ),
@@ -315,7 +323,7 @@ impl App {
             Ok(settings) => settings,
             Err(crate::settings_panel::StoreError::Corrupt) => {
                 settings_status =
-                    Some("Einstellungs-Datei ist beschädigt – Standardwerte geladen.".to_owned());
+                    Some("Einstellungs-Datei ist beschädigt – Standardwerte geladen, Sicherung liegt als settings.json.corrupt vor.".to_owned());
                 Settings::default()
             }
             Err(crate::settings_panel::StoreError::Io(error)) => {
@@ -368,6 +376,8 @@ impl App {
             preset_store: settings.preset_store,
             settings_store,
             remember_volume: settings.remember_volume,
+            playlist_columns: settings.playlist_columns,
+            radio_columns: settings.radio_columns,
             last_volume,
             settings_status,
             eq_status: None,
@@ -453,6 +463,8 @@ impl App {
             remember_volume: self.remember_volume,
             volume: self.last_volume,
             preset_store: self.preset_store.clone(),
+            playlist_columns: self.playlist_columns,
+            radio_columns: self.radio_columns,
         };
         match self.settings_store.save(&settings) {
             Ok(()) => true,
@@ -709,7 +721,7 @@ impl App {
                                 theme::TEXT_SECONDARY,
                                 "Verbindung wird wiederhergestellt …",
                             );
-                        } else if state.playing {
+                        } else if transport::offers_pause(state) {
                             ui.colored_label(theme::ACCENT, "Läuft");
                         } else {
                             ui.colored_label(theme::TEXT_SECONDARY, "Pausiert");
@@ -753,7 +765,7 @@ impl App {
                                     .size(theme::FONT_SUBTITLE)
                                     .color(theme::TEXT_SECONDARY),
                                 );
-                                if state.playing {
+                                if transport::offers_pause(state) {
                                     ui.colored_label(theme::ACCENT, "Läuft");
                                 } else {
                                     ui.colored_label(theme::TEXT_SECONDARY, "Pausiert");

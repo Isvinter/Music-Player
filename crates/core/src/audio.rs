@@ -13,14 +13,15 @@
 //! [`AudioSource::read_samples`]. Commands travel over an `mpsc` channel.
 //! `play` and `seek` wait for an acknowledgement, so their `io::Result`
 //! reflects the actual open/seek outcome instead of a fire-and-forget
-//! request. Position is the decoded frame count minus what is still
+//! request. Network I/O runs on a separate thread per connection (see
+//! [`StreamReader`]), so a slow server never delays a command. Position is the decoded frame count minus what is still
 //! buffered, i.e. approximately what has actually been consumed.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,7 +31,7 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSource, MediaSourceStream, ReadOnlySource};
+use symphonia::core::io::{MediaSourceStream, ReadOnlySource};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::Time;
@@ -45,9 +46,20 @@ const MAX_URL_ATTEMPTS: u32 = 3;
 /// Backoff before the second URL attempt; doubles for each later retry
 /// (1 s, then 2 s).
 const URL_RETRY_BASE: Duration = Duration::from_secs(1);
-/// Continuous decoding for this long marks a URL connection as stable;
-/// a reconnect cycle always starts with a fresh attempt budget.
+/// A URL connection that lasted this long counts as stable: its drop
+/// starts a fresh attempt budget. Dropping earlier uses up an attempt,
+/// so a server that keeps hanging up is not retried forever.
 const URL_STABLE_AFTER: Duration = Duration::from_secs(10);
+/// A stream that delivers no data for this long is considered dead.
+#[cfg(not(test))]
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often a waiting [`StreamReader`] checks for cancellation.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+/// Size and number of the chunks buffered between network and decoder.
+const STREAM_CHUNK_BYTES: usize = 4_096;
+const STREAM_CHUNKS: usize = 16;
 
 /// Scratch buffer for one decoded packet, in stereo-interleaved samples
 /// (2048 stereo frames, above the MP3 maximum of 1152 frames per packet).
@@ -83,14 +95,90 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
-fn open_http_reader(url: &str) -> io::Result<Box<dyn MediaSource + Send + Sync>> {
+/// Tells a blocked stream read to give up.
+type Cancelled = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Reads a live stream fetched by its own network thread.
+///
+/// HTTP connects and reads can block for many seconds. Keeping them off
+/// the decoder thread lets a read end as soon as `cancelled` reports
+/// `true`, or with `TimedOut` after [`STREAM_STALL_TIMEOUT`] without data.
+/// The network thread exits once this reader is dropped.
+struct StreamReader {
+    // `MediaSource` requires `Sync`, which a bare `Receiver` is not.
+    chunks: Mutex<Receiver<io::Result<Vec<u8>>>>,
+    current: io::Cursor<Vec<u8>>,
+    cancelled: Cancelled,
+}
+
+impl StreamReader {
+    fn open(url: &str, cancelled: Cancelled) -> StreamReader {
+        let (sender, chunks) = mpsc::sync_channel(STREAM_CHUNKS);
+        let url = url.to_owned();
+        thread::spawn(move || {
+            if let Err(error) = fetch_stream(&url, &sender) {
+                let _ = sender.send(Err(error));
+            }
+        });
+        StreamReader {
+            chunks: Mutex::new(chunks),
+            current: io::Cursor::new(Vec::new()),
+            cancelled,
+        }
+    }
+}
+
+impl Read for StreamReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + STREAM_STALL_TIMEOUT;
+        loop {
+            if (self.cancelled)() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let read = self.current.read(out)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            let chunks = self
+                .chunks
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match chunks.recv_timeout(CANCEL_POLL) {
+                Ok(chunk) => self.current = io::Cursor::new(chunk?),
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(RecvTimeoutError::Disconnected) => return Ok(0),
+            }
+        }
+    }
+}
+
+/// Network thread body: forwards the response body until it ends or the
+/// receiving [`StreamReader`] is gone.
+fn fetch_stream(url: &str, sender: &SyncSender<io::Result<Vec<u8>>>) -> io::Result<()> {
     let response = http_agent()
         .get(url)
         .header("User-Agent", "mp3_player/0.1")
         .call()
         .map_err(to_io_error_ureq)?;
-    let (_, body) = response.into_parts();
-    Ok(Box::new(ReadOnlySource::new(body.into_reader())))
+    let mut body = response.into_body().into_reader();
+    loop {
+        let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES];
+        match body.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(read) => {
+                chunk.truncate(read);
+                if sender.send(Ok(chunk)).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Rewrites `input` (interleaved, `channels` per frame) as stereo-interleaved
@@ -121,12 +209,15 @@ fn interleave_to_stereo(input: &[f32], channels: usize, out: &mut [f32]) -> usiz
 /// A format reader, decoder and track id for one opened source.
 type OpenDecoder = (Box<dyn FormatReader>, Box<dyn AudioDecoder>, u32);
 
-fn open_decoder_source(source: &PlaySource) -> io::Result<OpenDecoder> {
+fn open_decoder_source(source: &PlaySource, cancelled: Cancelled) -> io::Result<OpenDecoder> {
     let mss = match source {
         PlaySource::File(path) => {
             MediaSourceStream::new(Box::new(File::open(path)?), Default::default())
         }
-        PlaySource::Url(url) => MediaSourceStream::new(open_http_reader(url)?, Default::default()),
+        PlaySource::Url(url) => MediaSourceStream::new(
+            Box::new(ReadOnlySource::new(StreamReader::open(url, cancelled))),
+            Default::default(),
+        ),
     };
     let mut hint = symphonia::core::formats::probe::Hint::new();
     hint.with_extension("mp3");
@@ -189,7 +280,13 @@ impl Decoder {
     /// Returns `Err` for missing files, unreachable or non-MP3 sources,
     /// and sources without a usable audio track.
     pub fn open_source(source: &PlaySource) -> io::Result<Decoder> {
-        let (format, decoder, track_id) = open_decoder_source(source)?;
+        Decoder::open_cancellable(source, Arc::new(|| false))
+    }
+
+    /// Like [`Decoder::open_source`]; opening and later reads of a URL
+    /// fail promptly once `cancelled` returns `true`.
+    fn open_cancellable(source: &PlaySource, cancelled: Cancelled) -> io::Result<Decoder> {
+        let (format, decoder, track_id) = open_decoder_source(source, cancelled)?;
 
         let params = decoder.codec_params().clone();
         let sample_rate = params.sample_rate.unwrap_or(0);
@@ -294,7 +391,7 @@ impl Decoder {
         // Fallback when the format reader cannot seek: reopen from scratch
         // and discard frames from the beginning. The file is the same, so
         // sample rate, channels and duration carry over unchanged.
-        let (format, decoder, track_id) = open_decoder_source(&self.source)?;
+        let (format, decoder, track_id) = open_decoder_source(&self.source, Arc::new(|| false))?;
         self.format = format;
         self.decoder = decoder;
         self.track_id = track_id;
@@ -408,9 +505,9 @@ impl Decoder {
                     self.decoder.reset();
                     continue;
                 }
-                Err(SymphoniaError::DecodeError(_)) | Err(SymphoniaError::IoError(_)) => {
-                    continue;
-                }
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                // Reading the source failed (dead stream, disk error);
+                // retrying here would loop forever.
                 Err(error) => {
                     self.finished = true;
                     return Err(to_io_error(error));
@@ -445,8 +542,16 @@ impl Decoder {
         let mut written = 0;
         while written < usable {
             if self.pending.is_empty() {
-                if self.finished || !self.fill_pending()? {
+                if self.finished {
                     break;
+                }
+                match self.fill_pending() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    // Hand out what was decoded before the error; the
+                    // decoder is finished now.
+                    Err(_) if written > 0 => break,
+                    Err(error) => return Err(error),
                 }
                 if self.pending.is_empty() {
                     // Decoded packet produced no samples; keep going
@@ -505,12 +610,8 @@ enum Command {
         seconds: f64,
         reply: Sender<io::Result<()>>,
     },
-    Pause {
-        reply: Sender<()>,
-    },
-    Resume {
-        reply: Sender<()>,
-    },
+    /// Re-check the shared `paused` flag after a resume.
+    Wake,
     Stop {
         reply: Sender<()>,
     },
@@ -541,61 +642,69 @@ enum ConnectOutcome {
     Disconnected,
 }
 
-/// Tries to open `url` up to [`MAX_URL_ATTEMPTS`] times, waiting
-/// [`URL_RETRY_BASE`] (doubling) between attempts. Before every attempt
-/// and between attempts it yields to a newer generation or a queued
-/// command, which is parked in `pending_command` instead of decoding.
+/// Takes the next queued command that is not a mere [`Command::Wake`].
+fn try_next_command(rx: &Receiver<Command>) -> Result<Command, TryRecvError> {
+    loop {
+        match rx.try_recv() {
+            Ok(Command::Wake) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Waits up to `timeout` for a command that is not [`Command::Wake`].
+fn wait_for_command(
+    rx: &Receiver<Command>,
+    timeout: Duration,
+) -> Result<Command, RecvTimeoutError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Command::Wake) => {}
+            other => return other,
+        }
+    }
+}
+
+/// Tries to open `url` until [`MAX_URL_ATTEMPTS`] `failures` have added
+/// up, waiting [`URL_RETRY_BASE`] (doubling) after each failure. The
+/// caller keeps `failures` across short-lived connections. A newer
+/// generation or a queued command aborts the connect at any point; the
+/// command is parked in `pending_command`.
 fn connect_url_with_retries(
     url: &str,
     shared: &Arc<Mutex<SharedState>>,
     generation: u64,
     rx: &Receiver<Command>,
     pending_command: &mut Option<Command>,
+    failures: &mut u32,
 ) -> ConnectOutcome {
-    // Aborts the connect (returning from this function) when a newer
-    // generation or a queued command supersedes it.
-    macro_rules! check_abort {
-        () => {
-            if shared.lock().unwrap().generation != generation {
+    let cancelled: Cancelled = {
+        let shared = Arc::clone(shared);
+        Arc::new(move || shared.lock().unwrap().generation != generation)
+    };
+    while *failures < MAX_URL_ATTEMPTS {
+        let backoff = match *failures {
+            0 => Duration::ZERO,
+            count => URL_RETRY_BASE.saturating_mul(1 << (count - 1)),
+        };
+        match wait_for_command(rx, backoff) {
+            Ok(command) => {
+                *pending_command = Some(command);
                 return ConnectOutcome::Aborted;
             }
-            match rx.try_recv() {
-                Ok(command) => {
-                    *pending_command = Some(command);
-                    return ConnectOutcome::Aborted;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return ConnectOutcome::Disconnected;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        };
-    }
-    for attempt in 0..MAX_URL_ATTEMPTS {
-        check_abort!();
-        match Decoder::open_source(&PlaySource::Url(url.to_owned())) {
-            Ok(opened) => {
-                // A command may have arrived while opening; do not
-                // install a decoder the caller has already replaced.
-                check_abort!();
-                return ConnectOutcome::Connected(opened);
-            }
-            Err(_) => {
-                if attempt + 1 >= MAX_URL_ATTEMPTS {
-                    return ConnectOutcome::Exhausted;
-                }
-                let backoff = URL_RETRY_BASE.saturating_mul(1 << attempt);
-                match rx.recv_timeout(backoff) {
-                    Ok(command) => {
-                        *pending_command = Some(command);
-                        return ConnectOutcome::Aborted;
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        return ConnectOutcome::Disconnected;
-                    }
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return ConnectOutcome::Disconnected,
+        }
+        let opened =
+            Decoder::open_cancellable(&PlaySource::Url(url.to_owned()), Arc::clone(&cancelled));
+        // Do not install a decoder the caller has already replaced.
+        if cancelled() {
+            return ConnectOutcome::Aborted;
+        }
+        match opened {
+            Ok(opened) => return ConnectOutcome::Connected(opened),
+            Err(_) => *failures += 1,
         }
     }
     ConnectOutcome::Exhausted
@@ -607,22 +716,31 @@ fn run_decoder_thread(
     rx: Receiver<Command>,
     mut producer: HeapProd<f32>,
     shared: Arc<Mutex<SharedState>>,
+    paused: Arc<AtomicBool>,
 ) {
     let mut decoder: Option<Decoder> = None;
-    let mut paused = false;
+    // The decoder reached the end of its file. It is kept so that a seek
+    // still works while the buffered tail plays out.
+    let mut ended = false;
     let mut generation: u64 = 0;
     let mut scratch = vec![0.0_f32; PACKET_BUFFER_SAMPLES];
     let mut pending_command: Option<Command> = None;
-    // When the current URL decoder started decoding; cleared once it has
-    // survived URL_STABLE_AFTER (each reconnect starts fresh anyway).
-    let mut stable_since: Option<Instant> = None;
+    // When the current URL connection was established, and how many
+    // attempts have failed since the last stable one.
+    let mut connected_at = Instant::now();
+    let mut url_failures = 0;
 
     loop {
         // Commands take priority over decoding.
-        if let Some(command) = pending_command.take().or_else(|| rx.try_recv().ok()) {
+        if let Some(command) = pending_command
+            .take()
+            .or_else(|| try_next_command(&rx).ok())
+        {
             match command {
                 Command::Play { source, reply } => {
                     generation = shared.lock().unwrap().generation;
+                    ended = false;
+                    url_failures = 0;
                     match source {
                         PlaySource::File(path) => match Decoder::open(&path) {
                             Ok(opened) => {
@@ -631,21 +749,17 @@ fn run_decoder_thread(
                                 state.channels = opened.channels;
                                 state.duration_secs = opened.duration_secs;
                                 state.decoded_frames = 0;
-                                state.playing = true;
+                                state.playing = !paused.load(Ordering::SeqCst);
                                 state.finished = false;
                                 state.is_url = false;
                                 state.connecting = false;
                                 state.reconnecting = false;
                                 state.stream_failed = false;
                                 decoder = Some(opened);
-                                paused = false;
-                                stable_since = None;
                                 let _ = reply.send(Ok(()));
                             }
                             Err(error) => {
                                 decoder = None;
-                                paused = false;
-                                stable_since = None;
                                 let mut state = shared.lock().unwrap();
                                 reset_track_state(&mut state);
                                 let _ = reply.send(Err(error));
@@ -653,8 +767,6 @@ fn run_decoder_thread(
                         },
                         PlaySource::Url(url) => {
                             decoder = None;
-                            paused = false;
-                            stable_since = None;
                             {
                                 let mut state = shared.lock().unwrap();
                                 state.is_url = true;
@@ -677,6 +789,7 @@ fn run_decoder_thread(
                                 generation,
                                 &rx,
                                 &mut pending_command,
+                                &mut url_failures,
                             ) {
                                 ConnectOutcome::Connected(opened) => {
                                     let mut state = shared.lock().unwrap();
@@ -684,13 +797,12 @@ fn run_decoder_thread(
                                     state.channels = opened.channels;
                                     state.duration_secs = opened.duration_secs;
                                     state.decoded_frames = 0;
-                                    state.playing = true;
+                                    state.playing = !paused.load(Ordering::SeqCst);
                                     state.finished = false;
                                     state.connecting = false;
                                     state.reconnecting = false;
                                     decoder = Some(opened);
-                                    paused = false;
-                                    stable_since = Some(Instant::now());
+                                    connected_at = Instant::now();
                                 }
                                 ConnectOutcome::Aborted => {
                                     shared.lock().unwrap().connecting = false;
@@ -698,6 +810,7 @@ fn run_decoder_thread(
                                 ConnectOutcome::Exhausted => {
                                     let mut state = shared.lock().unwrap();
                                     state.stream_failed = true;
+                                    state.sample_rate = 0;
                                     state.connecting = false;
                                     state.playing = false;
                                     decoder = None;
@@ -713,7 +826,8 @@ fn run_decoder_thread(
                             generation = shared.lock().unwrap().generation;
                             let mut state = shared.lock().unwrap();
                             state.decoded_frames = decoder.position_frames();
-                            state.playing = !paused;
+                            state.playing = !paused.load(Ordering::SeqCst);
+                            ended = false;
                             state.finished = false;
                             let _ = reply.send(Ok(()));
                         }
@@ -732,21 +846,9 @@ fn run_decoder_thread(
                         )));
                     }
                 },
-                Command::Pause { reply } => {
-                    paused = true;
-                    shared.lock().unwrap().playing = false;
-                    let _ = reply.send(());
-                }
-                Command::Resume { reply } => {
-                    if decoder.is_some() {
-                        paused = false;
-                        shared.lock().unwrap().playing = true;
-                    }
-                    let _ = reply.send(());
-                }
+                Command::Wake => {}
                 Command::Stop { reply } => {
                     decoder = None;
-                    paused = false;
                     let mut state = shared.lock().unwrap();
                     reset_track_state(&mut state);
                     let _ = reply.send(());
@@ -755,7 +857,7 @@ fn run_decoder_thread(
             continue;
         }
 
-        if decoder.is_none() || paused {
+        if decoder.is_none() || ended || paused.load(Ordering::SeqCst) {
             match rx.recv() {
                 Ok(command) => pending_command = Some(command),
                 Err(_) => return,
@@ -783,7 +885,15 @@ fn run_decoder_thread(
                 };
                 if let Some(url) = url {
                     decoder = None;
-                    stable_since = None;
+                    if shared.lock().unwrap().generation != generation {
+                        // Cancelled by a command that is on its way.
+                        continue;
+                    }
+                    if connected_at.elapsed() >= URL_STABLE_AFTER {
+                        url_failures = 0;
+                    } else {
+                        url_failures += 1;
+                    }
                     {
                         let mut state = shared.lock().unwrap();
                         state.reconnecting = true;
@@ -795,19 +905,19 @@ fn run_decoder_thread(
                         generation,
                         &rx,
                         &mut pending_command,
+                        &mut url_failures,
                     ) {
                         ConnectOutcome::Connected(opened) => {
                             let mut state = shared.lock().unwrap();
                             state.sample_rate = opened.sample_rate;
                             state.channels = opened.channels;
                             state.duration_secs = opened.duration_secs;
-                            state.playing = true;
+                            state.playing = !paused.load(Ordering::SeqCst);
                             state.finished = false;
                             state.reconnecting = false;
                             state.connecting = false;
                             decoder = Some(opened);
-                            paused = false;
-                            stable_since = Some(Instant::now());
+                            connected_at = Instant::now();
                         }
                         ConnectOutcome::Aborted => {
                             shared.lock().unwrap().reconnecting = false;
@@ -815,6 +925,7 @@ fn run_decoder_thread(
                         ConnectOutcome::Exhausted => {
                             let mut state = shared.lock().unwrap();
                             state.stream_failed = true;
+                            state.sample_rate = 0;
                             state.reconnecting = false;
                             state.playing = false;
                             decoder = None;
@@ -828,15 +939,10 @@ fn run_decoder_thread(
                     let mut state = shared.lock().unwrap();
                     state.playing = false;
                     state.finished = true;
-                    decoder = None;
+                    ended = true;
                 }
             }
             Ok(written) => {
-                if let Some(since) = stable_since {
-                    if since.elapsed() >= URL_STABLE_AFTER {
-                        stable_since = None;
-                    }
-                }
                 // Push only while the generation is unchanged, under the
                 // shared lock so a concurrent play/seek cannot clear the
                 // buffer between the check and the push.
@@ -845,13 +951,13 @@ fn run_decoder_thread(
                     // Check for commands / disconnect before pushing, so
                     // a dropped sender cannot leave this loop spinning
                     // once the ring is full and no consumer drains it.
-                    match rx.try_recv() {
+                    match try_next_command(&rx) {
                         Ok(command) => {
                             pending_command = Some(command);
                             break;
                         }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty) => {}
                     }
                     let mut state = shared.lock().unwrap();
                     if state.generation != generation {
@@ -866,16 +972,28 @@ fn run_decoder_thread(
                     if remaining.is_empty() {
                         break;
                     }
+                    // Paused: keep the undelivered samples and sleep
+                    // until the next command instead of polling.
+                    if paused.load(Ordering::SeqCst) {
+                        match rx.recv() {
+                            Ok(Command::Wake) => continue,
+                            Ok(command) => {
+                                pending_command = Some(command);
+                                break;
+                            }
+                            Err(_) => return,
+                        }
+                    }
                     // Buffer full: wait briefly and re-check commands.
                     // A disconnected channel must exit, not fall through
                     // and busy-spin.
-                    match rx.recv_timeout(Duration::from_millis(5)) {
+                    match wait_for_command(&rx, Duration::from_millis(5)) {
                         Ok(command) => {
                             pending_command = Some(command);
                             break;
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
             }
@@ -891,9 +1009,9 @@ pub struct AudioSource {
     handle: Option<JoinHandle<()>>,
     consumer: Mutex<HeapCons<f32>>,
     shared: Arc<Mutex<SharedState>>,
-    /// Guards against decoding while paused (the decoder thread also
-    /// stops pushing, but buffered samples must not leak out either).
-    paused: AtomicBool,
+    /// Set by `pause`/`resume`, read by the decoder thread (stops
+    /// decoding) and `read_samples` (keeps buffered samples back).
+    paused: Arc<AtomicBool>,
 }
 
 impl AudioSource {
@@ -917,15 +1035,17 @@ impl AudioSource {
         }));
         let (sender, rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
+        let paused = Arc::new(AtomicBool::new(false));
+        let thread_paused = Arc::clone(&paused);
         let handle = thread::spawn(move || {
-            run_decoder_thread(rx, producer, thread_shared);
+            run_decoder_thread(rx, producer, thread_shared, thread_paused);
         });
         AudioSource {
             sender: Some(sender),
             handle: Some(handle),
             consumer: Mutex::new(consumer),
             shared,
-            paused: AtomicBool::new(false),
+            paused,
         }
     }
 
@@ -954,18 +1074,32 @@ impl AudioSource {
     }
 
     /// Pauses decoding and stops [`AudioSource::read_samples`] from
-    /// draining the buffer. Waits until the decoder thread has paused.
-    /// No-op without a loaded track.
+    /// draining the buffer. Never waits for the decoder thread. While a
+    /// stream is still connecting, the connect goes on in the background.
     pub fn pause(&mut self) {
         self.paused.store(true, Ordering::SeqCst);
-        self.send_ack(|reply| Command::Pause { reply });
+        self.shared.lock().unwrap().playing = false;
     }
 
-    /// Resumes a paused track. Waits until the decoder thread has
-    /// resumed. No-op without a loaded track.
+    /// Resumes a paused track. Never waits for the decoder thread.
     pub fn resume(&mut self) {
         self.paused.store(false, Ordering::SeqCst);
-        self.send_ack(|reply| Command::Resume { reply });
+        {
+            let mut state = self.shared.lock().unwrap();
+            state.playing = state.sample_rate != 0
+                && !state.finished
+                && !state.connecting
+                && !state.reconnecting;
+        }
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(Command::Wake);
+        }
+    }
+
+    /// Whether playback is paused, even while connecting or in the
+    /// buffered tail of a finished track.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
     }
 
     /// Seeks the current track to `seconds`. Waits for the decoder
@@ -1095,8 +1229,11 @@ impl AudioSource {
     /// drained by [`AudioSource::read_samples`]. `false` when no track is
     /// loaded (never played, stopped, or failed to open). Callers
     /// advancing to the next track should wait for this, otherwise they
-    /// would clear the buffered tail with `play`.
+    /// would clear the buffered tail with `play`. `false` while paused.
     pub fn is_finished(&self) -> bool {
+        if self.is_paused() {
+            return false;
+        }
         let state = self.shared.lock().unwrap();
         if !state.finished || state.sample_rate == 0 {
             return false;
@@ -1137,7 +1274,9 @@ impl Default for AudioSource {
 
 impl Drop for AudioSource {
     fn drop(&mut self) {
-        // Close the command channel and wait for the thread to exit.
+        // Cancel a pending stream read, close the command channel and
+        // wait for the thread to exit.
+        self.bump_generation_and_clear();
         drop(self.sender.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -1714,5 +1853,209 @@ mod tests {
             source.is_playing(),
             "URL stream must still be playing after a rejected seek"
         );
+    }
+
+    /// Serves every connection with `handler(connection_index, stream)`
+    /// and counts the connections.
+    fn serve(
+        handler: impl Fn(usize, std::net::TcpStream) + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let port = listener.local_addr().expect("address").port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connections = Arc::clone(&count);
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let index = connections.fetch_add(1, Ordering::SeqCst);
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || handler(index, stream));
+            }
+        });
+        (format!("http://127.0.0.1:{port}/stream.mp3"), count)
+    }
+
+    /// Answers with the first `bytes` of the fixture; the announced
+    /// length is far larger, like a live stream.
+    fn send_stream_part(stream: &mut std::net::TcpStream, bytes: usize) {
+        use std::io::Write as _;
+        read_http_request(stream);
+        let fixture = std::fs::read(fixture_path()).expect("fixture should be readable");
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 99999999\r\n\r\n",
+        );
+        let _ = stream.write_all(&fixture[..bytes.min(fixture.len())]);
+    }
+
+    /// Drains `source` until `done` holds; `false` after `timeout`.
+    fn drain_until(
+        source: &mut AudioSource,
+        timeout: Duration,
+        done: impl Fn(&AudioSource) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut out = vec![0.0_f32; 8192];
+        while Instant::now() < deadline {
+            if done(source) {
+                return true;
+            }
+            source.read_samples(&mut out);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn haengender_stream_wird_neu_verbunden() {
+        let (url, connections) = serve(|_, mut stream| {
+            send_stream_part(&mut stream, 100_000);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+
+        assert!(
+            drain_until(&mut source, Duration::from_secs(20), |_| connections
+                .load(Ordering::SeqCst)
+                >= 2),
+            "a stalled stream must trigger a reconnect"
+        );
+    }
+
+    #[test]
+    fn stop_blockiert_nicht_waehrend_der_server_schweigt() {
+        let (url, _) = serve(|_, _stream| std::thread::sleep(Duration::from_secs(60)));
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        std::thread::sleep(Duration::from_millis(200));
+
+        let start = Instant::now();
+        source.stop();
+
+        assert!(start.elapsed() < Duration::from_secs(1), "stop blocked");
+        assert!(!source.is_connecting());
+    }
+
+    #[test]
+    fn neuer_titel_startet_sofort_trotz_haengendem_stream() {
+        let (url, _) = serve(|_, mut stream| {
+            send_stream_part(&mut stream, 20_000);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        assert!(drain_until(&mut source, Duration::from_secs(5), |s| s.is_playing()));
+        std::thread::sleep(Duration::from_millis(200));
+
+        let start = Instant::now();
+        source.pause();
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("file should play");
+
+        assert!(start.elapsed() < Duration::from_secs(1), "play blocked");
+        assert!(source.is_playing());
+        assert!(source.duration_secs().is_some());
+    }
+
+    #[test]
+    fn resume_bricht_verbindungsaufbau_nicht_ab() {
+        // The first connection is dropped, the retry succeeds.
+        let (url, _) = serve(|index, mut stream| {
+            if index > 0 {
+                send_stream_part(&mut stream, usize::MAX);
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(source.is_connecting());
+
+        source.resume();
+
+        assert!(
+            drain_until(&mut source, Duration::from_secs(8), |s| s.is_playing()),
+            "resume must not cancel the pending connect"
+        );
+    }
+
+    #[test]
+    fn pause_beim_verbinden_haelt_an_und_resume_spielt() {
+        let (url, _) = serve(|_, mut stream| {
+            std::thread::sleep(Duration::from_millis(400));
+            send_stream_part(&mut stream, usize::MAX);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        std::thread::sleep(Duration::from_millis(100));
+
+        source.pause();
+        assert!(
+            drain_until(&mut source, Duration::from_secs(5), |s| !s.is_connecting()
+                && s.sample_rate() != 0),
+            "connecting continues while paused"
+        );
+        assert!(!source.is_playing());
+
+        source.resume();
+        assert!(source.is_playing());
+        let mut out = vec![0.0_f32; 2048];
+        assert!(read_some(&mut source, &mut out) > 0);
+    }
+
+    #[test]
+    fn sofort_abbrechender_stream_wird_begrenzt_wiederholt() {
+        let (url, connections) = serve(|_, mut stream| send_stream_part(&mut stream, 5_000));
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+
+        assert!(
+            drain_until(&mut source, Duration::from_secs(10), |s| s
+                .take_stream_failed()),
+            "a stream that keeps dropping must be reported as failed"
+        );
+        assert!(connections.load(Ordering::SeqCst) <= MAX_URL_ATTEMPTS as usize);
+    }
+
+    #[test]
+    fn seek_nach_decoder_ende_spult_zurueck() {
+        let mut source = AudioSource::new();
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
+        assert!(drain_until(&mut source, Duration::from_secs(5), |s| s
+            .is_decoder_finished()));
+
+        source
+            .seek(2.0)
+            .expect("seek in the buffered tail should work");
+
+        assert!(!source.is_finished(), "seek must not end the track");
+        assert!(source.is_playing());
+        assert!((1.5..4.0).contains(&source.position()));
+    }
+
+    #[test]
+    fn pause_verliert_keine_samples() {
+        let count = |pauses: bool| {
+            let mut source = AudioSource::new();
+            source
+                .play(&PlaySource::File(fixture_path()))
+                .expect("play should succeed");
+            let mut out = vec![0.0_f32; 8192];
+            let mut total = 0;
+            while !source.is_finished() {
+                total += source.read_samples(&mut out);
+                if pauses {
+                    source.pause();
+                    source.resume();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            total
+        };
+        assert_eq!(count(true), count(false));
     }
 }

@@ -52,6 +52,9 @@ pub trait PlaybackEngine {
     fn duration_secs(&self) -> Option<f64>;
     /// Whether the engine is currently decoding.
     fn is_playing(&self) -> bool;
+    /// Whether the user paused playback. Unlike `!is_playing()` this is
+    /// `false` while connecting and in the buffered tail of a track.
+    fn is_paused(&self) -> bool;
     /// Whether the current track has fully played out (decoder at end of
     /// stream *and* buffered samples drained). `false` with no track.
     fn is_finished(&self) -> bool;
@@ -144,6 +147,10 @@ impl PlaybackEngine for OutputEngine {
         self.lock_source().is_playing()
     }
 
+    fn is_paused(&self) -> bool {
+        self.lock_source().is_paused()
+    }
+
     fn is_finished(&self) -> bool {
         self.lock_source().is_finished()
     }
@@ -197,6 +204,10 @@ pub struct PlayerState {
     pub position_secs: f64,
     pub duration_secs: Option<f64>,
     pub playing: bool,
+    /// A track or station is loaded and paused by the user. `playing` is
+    /// also `false` while connecting or draining, so use this one to
+    /// choose between a play and a pause button.
+    pub paused: bool,
     /// A track is loaded, its decoder reached the end of the stream,
     /// but the buffered tail is still draining (`playing` is already
     /// `false`, `is_finished` not yet `true`). Callers must keep
@@ -334,16 +345,17 @@ impl Player {
         }
     }
 
-    /// Pauses when playing, resumes when paused; no-op without a
-    /// loaded track or station.
+    /// Resumes when paused, pauses otherwise (also while connecting and
+    /// in the buffered tail of a track); no-op without a loaded track
+    /// or station.
     pub fn toggle(&mut self) {
         if self.current_track.is_none() && self.current_station.is_none() {
             return;
         }
-        if self.engine.is_playing() {
-            self.engine.pause();
-        } else {
+        if self.engine.is_paused() {
             self.engine.resume();
+        } else {
+            self.engine.pause();
         }
     }
 
@@ -514,6 +526,7 @@ impl Player {
                 None
             },
             playing,
+            paused: (has_track || is_radio) && self.engine.is_paused(),
             draining,
             volume: self.volume,
             shuffle: self.shuffle,
@@ -853,6 +866,10 @@ mod tests {
 
         fn is_playing(&self) -> bool {
             lock(&self.state).playing
+        }
+
+        fn is_paused(&self) -> bool {
+            lock(&self.state).paused
         }
 
         fn is_finished(&self) -> bool {
@@ -1867,5 +1884,38 @@ mod tests {
             player.state().current_station.as_ref().map(|s| s.id),
             Some(station_a.id)
         );
+    }
+
+    #[test]
+    fn toggle_pausiert_auch_im_ausklingenden_titelende() {
+        let dir = temp_dir();
+        let mut playlist = Playlist::new("Test");
+        playlist.add(track_at(&existing_file(&dir.path, "A.mp3")));
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        player.play(&playlist);
+        mark_decoder_finished(&state);
+
+        player.toggle();
+
+        assert!(lock(&state).paused, "toggle in the tail must pause");
+    }
+
+    #[test]
+    fn toggle_beim_verbinden_pausiert() {
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        let radio = station("A", "http://a");
+        player.play_station(&radio, std::slice::from_ref(&radio));
+        {
+            let mut inner = lock(&state);
+            inner.connecting = true;
+            inner.playing = false;
+        }
+
+        player.toggle();
+        assert!(lock(&state).paused);
+        player.toggle();
+        assert!(!lock(&state).paused);
     }
 }
