@@ -112,11 +112,25 @@ impl From<io::Error> for StoreError {
 #[derive(Debug, Clone)]
 pub struct PlaylistStore {
     path: PathBuf,
+    media_root: Option<PathBuf>,
 }
 
 impl PlaylistStore {
     pub fn new(path: impl Into<PathBuf>) -> PlaylistStore {
-        PlaylistStore { path: path.into() }
+        PlaylistStore {
+            path: path.into(),
+            media_root: None,
+        }
+    }
+
+    /// Like [`PlaylistStore::new`], but stores track paths below `root`
+    /// relative to it. iOS may move an app's folder on every update, so
+    /// absolute paths would not survive there.
+    pub fn with_media_root(path: impl Into<PathBuf>, root: impl Into<PathBuf>) -> PlaylistStore {
+        PlaylistStore {
+            path: path.into(),
+            media_root: Some(root.into()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -141,10 +155,17 @@ impl PlaylistStore {
                 return Err(StoreError::from(error));
             }
         };
-        serde_json::from_slice(&contents).map_err(|_| {
+        let mut playlists: Vec<Playlist> = serde_json::from_slice(&contents).map_err(|_| {
             set_aside(&self.path);
             StoreError::Corrupt
-        })
+        })?;
+        if let Some(root) = &self.media_root {
+            for track in playlists.iter_mut().flat_map(|list| &mut list.tracks) {
+                // Joining an absolute path keeps it as it is.
+                track.path = root.join(&track.path);
+            }
+        }
+        Ok(playlists)
     }
 
     /// Writes `playlists` as JSON atomically: the content is written to
@@ -157,7 +178,18 @@ impl PlaylistStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let contents = serde_json::to_string_pretty(playlists)?;
+        let contents = match &self.media_root {
+            None => serde_json::to_string_pretty(playlists)?,
+            Some(root) => {
+                let mut relative = playlists.to_vec();
+                for track in relative.iter_mut().flat_map(|list| &mut list.tracks) {
+                    if let Ok(path) = track.path.strip_prefix(root) {
+                        track.path = path.to_path_buf();
+                    }
+                }
+                serde_json::to_string_pretty(&relative)?
+            }
+        };
         let tmp_path = tmp_path_for(&self.path);
         if let Err(error) = std::fs::write(&tmp_path, contents)
             .and_then(|()| std::fs::rename(&tmp_path, &self.path))
@@ -360,5 +392,29 @@ mod tests {
             .collect();
         kept.sort();
         assert_eq!(kept, ["{ broken one", "{ broken two"]);
+    }
+
+    #[test]
+    fn medienordner_darf_umziehen() {
+        let dir = temp_dir();
+        let path = dir.path.join("playlists.json");
+        let mut playlist = Playlist::new("P");
+        playlist.add(make_track("/old/Documents/Musik/A.mp3", "A"));
+        playlist.add(make_track("/elsewhere/B.mp3", "B"));
+        PlaylistStore::with_media_root(&path, "/old/Documents")
+            .save(std::slice::from_ref(&playlist))
+            .expect("save");
+
+        let json = std::fs::read_to_string(&path).expect("file");
+        assert!(!json.contains("/old"), "path must be stored relative");
+
+        let loaded = PlaylistStore::with_media_root(&path, "/new/Documents")
+            .load()
+            .expect("load");
+        assert_eq!(
+            loaded[0].tracks[0].path,
+            Path::new("/new/Documents/Musik/A.mp3")
+        );
+        assert_eq!(loaded[0].tracks[1].path, Path::new("/elsewhere/B.mp3"));
     }
 }
