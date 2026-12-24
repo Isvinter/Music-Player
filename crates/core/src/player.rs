@@ -16,6 +16,7 @@
 //! never cut off by starting the next one early.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,7 +24,7 @@ use uuid::Uuid;
 
 use crate::audio::{AudioSource, PlaySource};
 use crate::equalizer::Equalizer;
-use crate::output::PlayerOutput;
+use crate::output::{PlayerOutput, SpectrumHandle};
 use crate::playlist::Playlist;
 use crate::queue::{Queue, Repeat};
 use crate::radio::RadioStation;
@@ -97,6 +98,10 @@ pub trait PlaybackEngine {
     /// Switches the FFT for [`PlaybackEngine::spectrum_snapshot`] on or
     /// off, so nothing is computed while no visualizer is visible.
     fn set_spectrum_enabled(&mut self, _enabled: bool) {}
+    /// Shared access to the spectrum; stays empty for engines without one.
+    fn spectrum_handle(&self) -> SpectrumHandle {
+        SpectrumHandle::default()
+    }
     /// Latest FFT spectrum, or an empty vector when the engine has none
     /// (e.g. a mock). Real engines return [`PlayerOutput::spectrum_snapshot`].
     fn spectrum_snapshot(&self) -> Vec<f32> {
@@ -212,8 +217,66 @@ impl PlaybackEngine for OutputEngine {
         self.output.set_spectrum_enabled(enabled);
     }
 
+    fn spectrum_handle(&self) -> SpectrumHandle {
+        self.output.spectrum_handle()
+    }
+
     fn spectrum_snapshot(&self) -> Vec<f32> {
         self.output.spectrum_snapshot()
+    }
+}
+
+/// A non-fatal problem worth telling the user. [`fmt::Display`] gives an
+/// English text; the iOS app words the variants itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerMessage {
+    PlaylistEmpty,
+    /// Tracks whose file is missing or could not be played.
+    Skipped {
+        titles: Vec<String>,
+    },
+    TrackFailed {
+        title: String,
+        reason: String,
+    },
+    SeekFailed {
+        reason: String,
+    },
+    StationFailed {
+        name: String,
+        reason: String,
+    },
+    /// All connection attempts of a station failed.
+    StationUnreachable {
+        name: String,
+    },
+    OutputLost {
+        reason: String,
+    },
+}
+
+impl fmt::Display for PlayerMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlayerMessage::PlaylistEmpty => write!(f, "Playlist is empty"),
+            PlayerMessage::Skipped { titles } => write!(
+                f,
+                "Skipped {} file(s) that could not be played: {}",
+                titles.len(),
+                titles.join(", ")
+            ),
+            PlayerMessage::TrackFailed { title, reason } => {
+                write!(f, "Could not play {title}: {reason}")
+            }
+            PlayerMessage::SeekFailed { reason } => write!(f, "Seek failed: {reason}"),
+            PlayerMessage::StationFailed { name, reason } => {
+                write!(f, "Could not play station {name}: {reason}")
+            }
+            PlayerMessage::StationUnreachable { name } => {
+                write!(f, "Could not reach station {name}")
+            }
+            PlayerMessage::OutputLost { reason } => write!(f, "Audio output lost: {reason}"),
+        }
     }
 }
 
@@ -251,7 +314,7 @@ pub struct PlayerState {
     pub volume: f32,
     pub shuffle: bool,
     pub repeat: Repeat,
-    pub message: Option<String>,
+    pub message: Option<PlayerMessage>,
 }
 
 /// Facade over a playback engine: queue snapshot, transport controls,
@@ -273,7 +336,7 @@ pub struct Player {
     shuffle: bool,
     repeat: Repeat,
     volume: f32,
-    message: Option<String>,
+    message: Option<PlayerMessage>,
     /// The output was lost and could not be reopened yet.
     output_lost: bool,
 }
@@ -301,6 +364,22 @@ impl Player {
     /// Creates a player driving a real [`PlayerOutput`].
     pub fn with_output(output: PlayerOutput) -> Player {
         Player::new(OutputEngine::new(output))
+    }
+
+    /// Like [`Player::with_output`], but opens no audio stream until
+    /// something is played. A missing device therefore only shows up as a
+    /// message at that point, and every play tries again.
+    pub fn with_deferred_output(sample_rate: u32, channels: u16) -> Player {
+        let mut player = Player::with_output(PlayerOutput::deferred(sample_rate, channels));
+        player.reset_output();
+        player
+    }
+
+    /// Tells the player that the system discarded the output (iOS: media
+    /// services were reset). Pauses; the next play or resume reopens it.
+    pub fn reset_output(&mut self) {
+        self.pause();
+        self.output_lost = true;
     }
 
     /// Starts playback of `playlist` from a fresh queue snapshot (order
@@ -343,7 +422,10 @@ impl Player {
         self.current_station = Some(station.clone());
         if let Err(error) = self.engine.play(&PlaySource::Url(station.url.clone())) {
             self.current_station = None;
-            self.message = Some(format!("Could not play station {}: {error}", station.name));
+            self.message = Some(PlayerMessage::StationFailed {
+                name: station.name.clone(),
+                reason: error.to_string(),
+            });
         }
     }
 
@@ -360,7 +442,7 @@ impl Player {
         self.station_position = 0;
         if self.queue.is_empty() {
             self.engine.stop();
-            self.message = Some("Playlist is empty".to_string());
+            self.message = Some(PlayerMessage::PlaylistEmpty);
             return;
         }
         let missing: HashSet<Uuid> = playlist
@@ -456,10 +538,9 @@ impl Player {
         };
         if id == current.id {
             if !current.path.exists() {
-                self.message = Some(format!(
-                    "Skipped 1 file(s) that could not be played: {}",
-                    current.title
-                ));
+                self.message = Some(PlayerMessage::Skipped {
+                    titles: vec![current.title],
+                });
                 self.stop_current();
                 return;
             }
@@ -470,7 +551,10 @@ impl Player {
                     self.message = None;
                 }
                 Err(error) => {
-                    self.message = Some(format!("Could not play {}: {error}", current.title));
+                    self.message = Some(PlayerMessage::TrackFailed {
+                        title: current.title,
+                        reason: error.to_string(),
+                    });
                     self.stop_current();
                 }
             }
@@ -485,7 +569,9 @@ impl Player {
             return;
         }
         if let Err(error) = self.engine.seek(seconds) {
-            self.message = Some(format!("Seek failed: {error}"));
+            self.message = Some(PlayerMessage::SeekFailed {
+                reason: error.to_string(),
+            });
         }
     }
 
@@ -522,6 +608,11 @@ impl Player {
         self.engine.spectrum_snapshot()
     }
 
+    /// Handle for reading the spectrum from another thread.
+    pub fn spectrum_handle(&self) -> SpectrumHandle {
+        self.engine.spectrum_handle()
+    }
+
     /// Current transport state. Polling `is_finished()` here advances
     /// automatically (repeat-one restarts, repeat-all wraps, repeat-off
     /// stops), so callers should invoke this while playing *and* while
@@ -541,7 +632,7 @@ impl Player {
         if self.engine.take_stream_failed() && self.current_track.is_none() {
             if let Some(station) = self.current_station.take() {
                 self.engine.stop();
-                self.message = Some(format!("Could not reach station {}", station.name));
+                self.message = Some(PlayerMessage::StationUnreachable { name: station.name });
             }
         }
         let advanced = self.advance_if_finished();
@@ -622,7 +713,9 @@ impl Player {
             Ok(()) => false,
             Err(error) => {
                 self.engine.pause();
-                self.message = Some(format!("Audio output lost: {error}"));
+                self.message = Some(PlayerMessage::OutputLost {
+                    reason: error.to_string(),
+                });
                 true
             }
         };
@@ -687,11 +780,7 @@ impl Player {
         self.message = if skipped.is_empty() {
             None
         } else {
-            Some(format!(
-                "Skipped {} file(s) that could not be played: {}",
-                skipped.len(),
-                skipped.join(", ")
-            ))
+            Some(PlayerMessage::Skipped { titles: skipped })
         };
     }
 }
@@ -1029,7 +1118,8 @@ mod tests {
         assert!(
             snapshot
                 .message
-                .as_deref()
+                .as_ref()
+                .map(ToString::to_string)
                 .is_some_and(|m| m.contains("Gone")),
             "missing track should be reported in message: {snapshot:?}"
         );
@@ -1236,7 +1326,8 @@ mod tests {
         assert!(
             snapshot
                 .message
-                .as_deref()
+                .as_ref()
+                .map(ToString::to_string)
                 .is_some_and(|m| m.contains("Broken")),
             "engine failure should be reported: {snapshot:?}"
         );
@@ -1437,7 +1528,8 @@ mod tests {
         assert!(
             snapshot
                 .message
-                .as_deref()
+                .as_ref()
+                .map(ToString::to_string)
                 .is_some_and(|m| m.contains("Second")),
             "deleted track should be reported: {snapshot:?}"
         );
@@ -1476,7 +1568,10 @@ mod tests {
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).stops >= 1);
-        let message = snapshot.message.expect("failed restart should be reported");
+        let message = snapshot
+            .message
+            .expect("failed restart should be reported")
+            .to_string();
         assert!(
             message.contains("Skipped 1") && message.matches("First").count() == 1,
             "skipped title must appear exactly once: {message}"
@@ -1513,7 +1608,10 @@ mod tests {
         assert_eq!(snapshot.current_track, None);
         assert!(!snapshot.playing);
         assert!(lock(&state).stops >= 1);
-        let message = snapshot.message.expect("missing file should be reported");
+        let message = snapshot
+            .message
+            .expect("missing file should be reported")
+            .to_string();
         assert!(
             message.matches("First").count() == 1,
             "skipped title must appear exactly once: {message}"
@@ -1547,7 +1645,8 @@ mod tests {
         assert!(
             snapshot
                 .message
-                .as_deref()
+                .as_ref()
+                .map(ToString::to_string)
                 .is_some_and(|m| m.contains("First")),
             "deleted restart target should be reported: {snapshot:?}"
         );
@@ -1578,7 +1677,8 @@ mod tests {
         assert!(
             snapshot
                 .message
-                .as_deref()
+                .as_ref()
+                .map(ToString::to_string)
                 .is_some_and(|m| m.contains("First")),
             "engine failure on restart should be reported: {snapshot:?}"
         );
@@ -1843,7 +1943,8 @@ mod tests {
         assert!(!snapshot.is_radio);
         let message = snapshot
             .message
-            .expect("unreachable station should be reported");
+            .expect("unreachable station should be reported")
+            .to_string();
         assert!(
             message.contains("Sender B") && message.contains("Could not reach"),
             "message should name the unreachable station: {message}"
@@ -1890,7 +1991,10 @@ mod tests {
         let snapshot = player.state();
         assert_eq!(snapshot.current_station, None);
         assert!(!snapshot.is_radio);
-        let message = snapshot.message.expect("stream failure should be reported");
+        let message = snapshot
+            .message
+            .expect("stream failure should be reported")
+            .to_string();
         assert!(
             message.contains("Sender A") && message.contains("Could not reach"),
             "message should name the failed station: {message}"
@@ -2070,5 +2174,19 @@ mod tests {
         player.pause();
         player.suspend_output();
         assert!(lock(&state).suspended);
+    }
+
+    #[test]
+    fn zurueckgesetzte_ausgabe_pausiert_und_oeffnet_erst_beim_fortsetzen() {
+        let (mut player, state) = playing_station();
+        player.reset_output();
+        let snapshot = player.state();
+        assert!(snapshot.paused);
+        assert_eq!(snapshot.message, None);
+        assert_eq!(lock(&state).rebuilds, 0);
+
+        player.resume();
+        assert_eq!(lock(&state).rebuilds, 1);
+        assert!(!player.state().paused);
     }
 }

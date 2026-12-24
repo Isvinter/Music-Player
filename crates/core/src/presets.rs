@@ -86,13 +86,98 @@ impl PresetStore {
         }
     }
 
-    fn find(&self, name: &str) -> Option<EqPreset> {
+    /// Looks a preset up by name; a user preset shadows a built-in of the
+    /// same name.
+    pub fn find(&self, name: &str) -> Option<EqPreset> {
         if let Some(preset) = self.user_presets.iter().find(|preset| preset.name == name) {
             return Some(preset.clone());
         }
         builtin_presets()
             .into_iter()
             .find(|preset| preset.name == name)
+    }
+}
+
+impl PresetStore {
+    /// All presets in display order: built-in first, then user presets.
+    pub fn all(&self) -> Vec<EqPreset> {
+        let mut presets = builtin_presets();
+        presets.extend(self.user_presets.iter().cloned());
+        presets
+    }
+
+    /// Whether `name` denotes a user preset (as opposed to a built-in).
+    pub fn is_user_preset(&self, name: &str) -> bool {
+        self.user_presets.iter().any(|preset| preset.name == name)
+    }
+
+    /// Saves `gains_db` under `name` (trimmed) and returns the name used.
+    /// An existing user preset is replaced; built-in names are rejected.
+    pub fn save(&mut self, name: &str, gains_db: [f32; 10]) -> Result<String, PresetError> {
+        let name = valid_name(name)?;
+        match self
+            .user_presets
+            .iter_mut()
+            .find(|preset| preset.name == name)
+        {
+            Some(existing) => existing.gains_db = gains_db,
+            None => self.user_presets.push(EqPreset {
+                name: name.clone(),
+                gains_db,
+            }),
+        }
+        Ok(name)
+    }
+
+    /// Renames the user preset `old_name` to `new_name` (trimmed), keeping
+    /// its gains and its role as the default.
+    pub fn rename(&mut self, old_name: &str, new_name: &str) -> Result<String, PresetError> {
+        let new_name = valid_name(new_name)?;
+        if new_name != old_name && self.is_user_preset(&new_name) {
+            return Err(PresetError::DuplicateName);
+        }
+        let preset = self
+            .user_presets
+            .iter_mut()
+            .find(|preset| preset.name == old_name)
+            .ok_or(PresetError::NotFound)?;
+        preset.name = new_name.clone();
+        if self.default_name.as_deref() == Some(old_name) {
+            self.default_name = Some(new_name.clone());
+        }
+        Ok(new_name)
+    }
+
+    /// Deletes the user preset `name`; `false` when there is none. If it
+    /// was the default, a reset falls back to flat.
+    pub fn delete(&mut self, name: &str) -> bool {
+        let before = self.user_presets.len();
+        self.user_presets.retain(|preset| preset.name != name);
+        let deleted = self.user_presets.len() < before;
+        if deleted && self.default_name.as_deref() == Some(name) {
+            self.default_name = None;
+        }
+        deleted
+    }
+}
+
+/// Why a preset could not be saved or renamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetError {
+    EmptyName,
+    BuiltinName,
+    DuplicateName,
+    NotFound,
+}
+
+fn valid_name(name: &str) -> Result<String, PresetError> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err(PresetError::EmptyName)
+    } else if builtin_presets().iter().any(|preset| preset.name == name) {
+        Err(PresetError::BuiltinName)
+    } else {
+        Ok(name.to_owned())
     }
 }
 

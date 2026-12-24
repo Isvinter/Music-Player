@@ -9,7 +9,7 @@
 //! [`crate::app::App::persist_settings`].
 
 use core::equalizer::Equalizer;
-use core::presets::{builtin_presets, EqPreset, PresetStore};
+use core::presets::{PresetError, PresetStore};
 use eframe::egui;
 
 use crate::app::App;
@@ -71,129 +71,49 @@ pub fn format_freq(freq_hz: f32) -> String {
     }
 }
 
-/// All presets in display order: built-in presets first, then user
-/// presets.
-pub fn all_presets(store: &PresetStore) -> Vec<EqPreset> {
-    let mut presets = builtin_presets();
-    presets.extend(store.user_presets.iter().cloned());
-    presets
-}
-
-/// Looks a preset up by name, searching user presets first (so a user
-/// preset shadows a built-in of the same name) and then the built-ins.
-pub fn find_preset(store: &PresetStore, name: &str) -> Option<EqPreset> {
-    store
-        .user_presets
-        .iter()
-        .find(|preset| preset.name == name)
-        .cloned()
-        .or_else(|| {
-            builtin_presets()
-                .into_iter()
-                .find(|preset| preset.name == name)
-        })
-}
-
-/// Whether `name` denotes a user preset (as opposed to a built-in).
-pub fn is_user_preset(store: &PresetStore, name: &str) -> bool {
-    store.user_presets.iter().any(|preset| preset.name == name)
-}
-
-/// Saves the current `gains_db` under `name` (trimmed). Saving over an
-/// existing user preset replaces its gains; built-in names and empty
-/// names are rejected.
+/// Saves the current `gains_db` under `name`; see [`PresetStore::save`].
 pub fn save_user_preset(
     store: &mut PresetStore,
     name: &str,
     gains_db: [f32; 10],
 ) -> Result<String, String> {
-    let name = name.trim().to_owned();
-    if name.is_empty() {
-        return Err("Preset-Name darf nicht leer sein.".to_owned());
-    }
-    if builtin_presets().iter().any(|preset| preset.name == name) {
-        return Err(format!(
-            "„{name}“ ist ein eingebautes Preset und kann nicht überschrieben werden."
-        ));
-    }
-    if let Some(existing) = store
-        .user_presets
-        .iter_mut()
-        .find(|preset| preset.name == name)
-    {
-        existing.gains_db = gains_db;
-    } else {
-        store.user_presets.push(EqPreset {
-            name: name.clone(),
-            gains_db,
-        });
-    }
-    Ok(name)
+    store
+        .save(name, gains_db)
+        .map_err(|error| preset_error_text(error, name))
 }
 
-/// Renames the user preset `old_name` to `new_name` (trimmed), keeping
-/// its gains and updating the default pointer when it named the old
-/// preset. Unknown sources, empty names, built-in names and names
-/// already taken by another user preset are rejected.
+/// Renames a user preset; see [`PresetStore::rename`].
 pub fn rename_user_preset(
     store: &mut PresetStore,
     old_name: &str,
     new_name: &str,
 ) -> Result<String, String> {
-    let new_name = new_name.trim().to_owned();
-    if new_name.is_empty() {
-        return Err("Preset-Name darf nicht leer sein.".to_owned());
-    }
-    if builtin_presets()
-        .iter()
-        .any(|preset| preset.name == new_name)
-    {
-        return Err(format!("„{new_name}“ ist ein eingebautes Preset."));
-    }
-    if store
-        .user_presets
-        .iter()
-        .any(|preset| preset.name != old_name && preset.name == new_name)
-    {
-        return Err(format!("Ein Preset namens „{new_name}“ existiert bereits."));
-    }
-    let Some(preset) = store
-        .user_presets
-        .iter_mut()
-        .find(|preset| preset.name == old_name)
-    else {
-        return Err(format!("Preset „{old_name}“ wurde nicht gefunden."));
-    };
-    preset.name = new_name.clone();
-    if store.default_name.as_deref() == Some(old_name) {
-        store.default_name = Some(new_name.clone());
-    }
-    Ok(new_name)
+    store.rename(old_name, new_name).map_err(|error| {
+        let subject = match error {
+            PresetError::NotFound => old_name,
+            _ => new_name,
+        };
+        preset_error_text(error, subject)
+    })
 }
 
-/// Deletes the user preset `name`. Returns `false` (and changes
-/// nothing) when there is no such user preset. Deleting the default
-/// preset clears the default pointer so a reset falls back to flat.
-pub fn delete_user_preset(store: &mut PresetStore, name: &str) -> bool {
-    let Some(index) = store
-        .user_presets
-        .iter()
-        .position(|preset| preset.name == name)
-    else {
-        return false;
-    };
-    store.user_presets.remove(index);
-    if store.default_name.as_deref() == Some(name) {
-        store.default_name = None;
+fn preset_error_text(error: PresetError, name: &str) -> String {
+    let name = name.trim();
+    match error {
+        PresetError::EmptyName => "Preset-Name darf nicht leer sein.".to_owned(),
+        PresetError::BuiltinName => {
+            format!("„{name}“ ist ein eingebautes Preset und kann nicht überschrieben werden.")
+        }
+        PresetError::DuplicateName => format!("Ein Preset namens „{name}“ existiert bereits."),
+        PresetError::NotFound => format!("Preset „{name}“ wurde nicht gefunden."),
     }
-    true
 }
 
 /// Applies the preset called `name` to `app`: all ten gains, forwarded
 /// to the player. Returns `false` and leaves the EQ untouched when the
 /// name matches no preset.
 pub fn apply_preset(app: &mut App, name: &str) -> bool {
-    let Some(preset) = find_preset(&app.preset_store, name) else {
+    let Some(preset) = app.preset_store.find(name) else {
         return false;
     };
     for (band, gain) in preset.gains_db.iter().enumerate() {
@@ -213,7 +133,7 @@ pub fn reset_to_default(app: &mut App) {
         .preset_store
         .default_name
         .clone()
-        .filter(|name| find_preset(&app.preset_store, name).is_some());
+        .filter(|name| app.preset_store.find(name).is_some());
 }
 
 /// Marks the currently selected preset as the default and persists it.
@@ -266,7 +186,7 @@ fn show_preset_selector(ui: &mut egui::Ui, app: &mut App) {
                     Option::<String>::None,
                     "— angepasst",
                 );
-                for preset in all_presets(&app.preset_store) {
+                for preset in app.preset_store.all() {
                     ui.selectable_value(
                         &mut app.selected_preset,
                         Some(preset.name.clone()),
@@ -415,7 +335,7 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
     let selected_user = app
         .selected_preset
         .clone()
-        .filter(|name| is_user_preset(&app.preset_store, name));
+        .filter(|name| app.preset_store.is_user_preset(name));
     ui.horizontal(|ui| {
         ui.label("Umbenennen:");
         ui.add(egui::TextEdit::singleline(&mut app.rename_preset_name).desired_width(140.0));
@@ -449,9 +369,7 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
         if app.confirm_delete_preset {
             if let Some(name) = &selected_user {
                 ui.label(format!("„{name}“ wirklich löschen?"));
-                if ui.button("Ja, löschen").clicked()
-                    && delete_user_preset(&mut app.preset_store, name)
-                {
+                if ui.button("Ja, löschen").clicked() && app.preset_store.delete(name) {
                     app.confirm_delete_preset = false;
                     app.selected_preset = None;
                     if app.persist_settings() {
@@ -479,6 +397,8 @@ fn show_preset_management(ui: &mut egui::Ui, app: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use core::presets::EqPreset;
+
     use super::*;
 
     fn store_with_user(name: &str, gains: [f32; 10]) -> PresetStore {
@@ -618,7 +538,7 @@ mod tests {
             name: "Mein".to_owned(),
             gains_db: [0.0; 10],
         });
-        let presets = all_presets(&store);
+        let presets = store.all();
         let names: Vec<&str> = presets.iter().map(|preset| preset.name.as_str()).collect();
         assert_eq!(names, ["Flat", "Bass+", "Treble+", "Pop", "Rock", "Mein"]);
     }
@@ -626,13 +546,13 @@ mod tests {
     #[test]
     fn find_preset_sucht_eigene_vor_eingebauten() {
         let store = store_with_user("Flat", [3.0; 10]);
-        let found = find_preset(&store, "Flat").expect("Flat should be found");
+        let found = store.find("Flat").expect("Flat should be found");
         assert_eq!(found.gains_db, [3.0; 10], "user preset shadows the builtin");
         assert_eq!(
-            find_preset(&store, "Rock").map(|preset| preset.name),
+            store.find("Rock").map(|preset| preset.name),
             Some("Rock".to_owned())
         );
-        assert!(find_preset(&store, "GibtEsNicht").is_none());
+        assert!(store.find("GibtEsNicht").is_none());
     }
 
     #[test]
@@ -688,10 +608,10 @@ mod tests {
     fn loeschen_entfernt_preset_und_raeumt_standard_auf() {
         let mut store = store_with_user("Mein", [1.0; 10]);
         store.default_name = Some("Mein".to_owned());
-        assert!(delete_user_preset(&mut store, "Mein"));
+        assert!(store.delete("Mein"));
         assert!(store.user_presets.is_empty());
         assert_eq!(store.default_name, None);
-        assert!(!delete_user_preset(&mut store, "Mein"));
+        assert!(!store.delete("Mein"));
     }
 
     #[test]
@@ -702,7 +622,7 @@ mod tests {
             gains_db: [0.0; 10],
         });
         store.default_name = Some("Standard".to_owned());
-        assert!(delete_user_preset(&mut store, "Anderes"));
+        assert!(store.delete("Anderes"));
         assert_eq!(store.default_name.as_deref(), Some("Standard"));
     }
 }

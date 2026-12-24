@@ -34,6 +34,7 @@ use rustfft::{Fft, FftPlanner};
 
 use crate::audio::AudioSource;
 use crate::equalizer::Equalizer;
+use crate::spectrum::aggregate_bars;
 
 /// FFT window length, in mono samples.
 pub const FFT_SIZE: usize = 2048;
@@ -514,6 +515,22 @@ pub struct PlayerOutput {
     channels: u16,
 }
 
+/// Read access to the latest FFT spectrum, independent of the thread that
+/// owns the [`PlayerOutput`].
+#[derive(Clone, Default)]
+pub struct SpectrumHandle(Arc<Mutex<Vec<f32>>>);
+
+impl SpectrumHandle {
+    /// The spectrum as `bars` visualizer bars, see
+    /// [`crate::spectrum::aggregate_bars`].
+    pub fn bars(&self, bars: usize) -> Vec<f32> {
+        match self.0.lock() {
+            Ok(snapshot) => aggregate_bars(&snapshot, bars),
+            Err(_) => vec![0.0; bars],
+        }
+    }
+}
+
 impl PlayerOutput {
     /// Starts a Float32-interleaved output stream at `sample_rate` Hz
     /// with `channels` channels on the default output device, with no
@@ -551,6 +568,11 @@ impl PlayerOutput {
         let mut output = PlayerOutput::closed(sample_rate, channels, source);
         output.rebuild()?;
         Ok(output)
+    }
+
+    /// An output without a stream; [`PlayerOutput::rebuild`] opens it.
+    pub fn deferred(sample_rate: u32, channels: u16) -> PlayerOutput {
+        PlayerOutput::closed(sample_rate, channels, Arc::new(Mutex::new(None)))
     }
 
     /// An output without a stream.
@@ -734,6 +756,11 @@ impl PlayerOutput {
         )
     }
 
+    /// Handle for reading the spectrum from another thread.
+    pub fn spectrum_handle(&self) -> SpectrumHandle {
+        SpectrumHandle(Arc::clone(&self.snapshot))
+    }
+
     /// Switches the FFT on or off. While off, the spectrum is all zero.
     pub fn set_spectrum_enabled(&self, enabled: bool) {
         self.spectrum_enabled.store(enabled, Ordering::Relaxed);
@@ -753,11 +780,6 @@ impl PlayerOutput {
     /// Actual channel count of the stream.
     pub fn channels(&self) -> u16 {
         self.channels
-    }
-
-    #[cfg(test)]
-    fn without_stream(sample_rate: u32, channels: u16) -> PlayerOutput {
-        PlayerOutput::closed(sample_rate, channels, Arc::new(Mutex::new(None)))
     }
 }
 
@@ -793,7 +815,7 @@ mod tests {
 
     #[test]
     fn spectrum_snapshot_hat_laenge_1024_und_werte_zwischen_0_und_1() {
-        let output = PlayerOutput::without_stream(48_000, 2);
+        let output = PlayerOutput::deferred(48_000, 2);
 
         let snapshot = output.spectrum_snapshot();
 
@@ -807,7 +829,7 @@ mod tests {
 
     #[test]
     fn set_volume_klammert_auf_0_bis_1() {
-        let output = PlayerOutput::without_stream(48_000, 2);
+        let output = PlayerOutput::deferred(48_000, 2);
 
         output.set_volume(1.5);
         assert_eq!(output.volume(), 1.0);
@@ -824,7 +846,7 @@ mod tests {
 
     #[test]
     fn set_eq_uebernimmt_gains_und_baut_fuer_device_rate_auf() {
-        let output = PlayerOutput::without_stream(48_000, 2);
+        let output = PlayerOutput::deferred(48_000, 2);
         let mut eq = Equalizer::new(44_100);
         eq.set_gain(0, 6.0);
         eq.set_gain(9, -3.0);
@@ -1222,7 +1244,7 @@ mod tests {
 
     #[test]
     fn abgeschaltetes_spektrum_rechnet_nicht_und_ist_leer() {
-        let output = PlayerOutput::without_stream(48_000, 2);
+        let output = PlayerOutput::deferred(48_000, 2);
         output.snapshot.lock().unwrap().fill(0.5);
         output.set_spectrum_enabled(false);
         assert!(output.spectrum_snapshot().iter().all(|bin| *bin == 0.0));
