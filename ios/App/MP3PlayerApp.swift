@@ -52,8 +52,11 @@ private final class Startup {
                     documents: root.appending(path: "Documents"), data: root.appending(path: "Data")))
             model.createPlaylist(named: "Test")
             let playlist = model.playlists[0].id
-            let urls = files.split(separator: ":").map { URL(filePath: String($0)) }
-            Task { await model.importFiles(urls, into: playlist) }
+            let items = files.split(separator: ":").map { path in
+                let url = URL(filePath: String(path))
+                return ImportItem(url: url, isFolder: false, root: url.deletingLastPathComponent())
+            }
+            model.startImport(items, to: .playlist(id: playlist))
             return model
         }
     }

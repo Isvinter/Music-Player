@@ -5,6 +5,8 @@ struct PlaylistsView: View {
     @State private var path: [String] = []
     @State private var naming: Naming?
     @State private var name = ""
+    @State private var search = ""
+    @State private var showsBrowser = false
     @State private var deleting: PlaylistInfo?
 
     private enum Naming {
@@ -14,7 +16,7 @@ struct PlaylistsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            List(model.playlists, id: \.id) { playlist in
+            List(shown, id: \.id) { playlist in
                 NavigationLink(value: playlist.id) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(playlist.name)
@@ -39,18 +41,26 @@ struct PlaylistsView: View {
                 if model.playlists.isEmpty {
                     ContentUnavailableView(
                         "Keine Playlists", systemImage: "music.note.list",
-                        description: Text("Lege mit + deine erste Playlist an."))
+                        description: Text("Lege mit + eine Playlist an oder importiere ganze Alben."))
                 }
             }
             .navigationTitle("Playlists")
             .navigationDestination(for: String.self) { PlaylistView(id: $0) }
             .toolbar {
-                Button("Neue Playlist", systemImage: "plus") {
-                    name = ""
-                    naming = .new
+                Menu("Hinzufügen", systemImage: "plus") {
+                    Button("Neue Playlist", systemImage: "music.note.list") {
+                        name = ""
+                        naming = .new
+                    }
+                    Button("Alben importieren", systemImage: "square.and.arrow.down") {
+                        showsBrowser = true
+                    }
+                    .disabled(model.importProgress != nil)
                 }
             }
+            .searchable(text: $search, prompt: "Playlists durchsuchen")
         }
+        .sheet(isPresented: $showsBrowser) { MusicBrowser(playlist: nil) }
         .alert(
             isNew ? "Neue Playlist" : "Playlist umbenennen",
             isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } }),
@@ -75,6 +85,12 @@ struct PlaylistsView: View {
         } message: { playlist in
             Text("„\(playlist.name)“ wird entfernt.")
         }
+    }
+
+    private var shown: [PlaylistInfo] {
+        search.isEmpty
+            ? model.playlists
+            : model.playlists.filter { $0.name.localizedStandardContains(search) }
     }
 
     private var isNew: Bool {

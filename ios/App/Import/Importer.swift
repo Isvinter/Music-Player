@@ -8,110 +8,192 @@ struct ImportProgress: Equatable, Sendable {
 struct ImportSummary {
     var added = 0
     var skipped = 0
+    /// Were already in their playlist.
+    var present = 0
+    var playlists = 0
+    var cancelled = false
     /// Set if the import ended early, e.g. because the storage is full.
     var stoppedBy: Error?
 }
 
-/// Copies MP3 files into the app's music folder and adds them to a
-/// playlist. Blocks, so it belongs on a background thread.
+struct NotEnoughSpace: Error, Equatable {
+    let needed: Int64
+    let available: Int64
+}
+
+/// Copies MP3 files into the app's music folder and adds them to playlists.
+/// Blocks, so it belongs on a background thread.
 struct Importer {
     let folders: Folders
-    /// Adds files to the playlist, see `Library.addTracks`.
-    let add: ([String]) throws -> AddResult
+    /// Free storage in bytes; replaced in tests.
+    var availableSpace: () -> Int64?
+    var isCancelled: () -> Bool = { false }
+
+    /// Stays free for the system and the app's own files.
+    private static let reserve: Int64 = 500_000_000
+    /// How many files are added to a playlist at once. Every time, all
+    /// playlists are saved.
+    private static let batch = 25
 
     private let manager = FileManager.default
 
-    init(folders: Folders, add: @escaping ([String]) throws -> AddResult) {
+    init(folders: Folders) {
         self.folders = folders
-        self.add = add
+        availableSpace = {
+            try? folders.documents
+                .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage
+        }
     }
 
-    /// `picked` are files or folders; folders are searched recursively.
-    func run(_ picked: [URL], onProgress: (ImportProgress) -> Void = { _ in }) -> ImportSummary {
-        // Files outside the app are only readable between these calls.
-        let accessed = picked.filter { $0.startAccessingSecurityScopedResource() }
-        defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
-
-        let files = picked.flatMap(mp3Files)
-        var progress = ImportProgress(total: files.count)
+    /// `add` puts files into the playlist of a group.
+    func run(
+        _ groups: [ImportGroup],
+        onProgress: (ImportProgress) -> Void = { _ in },
+        add: (ImportGroup, [String]) throws -> AddResult
+    ) -> ImportSummary {
+        var progress = ImportProgress(total: groups.reduce(0) { $0 + $1.files.count })
         var summary = ImportSummary()
         onProgress(progress)
-        for file in files {
-            do {
-                if try importFile(file) {
-                    summary.added += 1
-                } else {
-                    summary.skipped += 1
+        do {
+            try checkSpace(for: groups)
+            for group in groups {
+                let before = summary.added
+                defer { if summary.added > before { summary.playlists += 1 } }
+                if isCancelled() { break }
+                var rest = group.files[...]
+                while !rest.isEmpty {
+                    try importBatch(
+                        rest.prefix(Self.batch), of: group, add: add, summary: &summary
+                    ) {
+                        progress.done += 1
+                        onProgress(progress)
+                    }
+                    if isCancelled() { break }
+                    rest = rest.dropFirst(Self.batch)
                 }
-            } catch let error where Self.stopsImport(error) {
-                summary.stoppedBy = error
+            }
+        } catch {
+            summary.stoppedBy = error
+        }
+        summary.cancelled = isCancelled()
+        return summary
+    }
+
+    /// Throws only what would make every following file fail as well.
+    private func importBatch(
+        _ files: ArraySlice<ImportFile>, of group: ImportGroup,
+        add: (ImportGroup, [String]) throws -> AddResult,
+        summary: inout ImportSummary, onFile: () -> Void
+    ) throws {
+        var ready: [String] = []
+        var copies: Set<String> = []
+        var stop: Error?
+        for file in files {
+            if isCancelled() { break }
+            do {
+                let (path, isNew) = try provide(file)
+                ready.append(path)
+                if isNew { copies.insert(path) }
+            } catch where Self.isStorageFull(error) {
+                stop = error
                 break
             } catch {
                 summary.skipped += 1
             }
-            progress.done += 1
-            onProgress(progress)
+            onFile()
         }
-        return summary
+        // What was copied is added even if the import ends here.
+        if !ready.isEmpty {
+            do {
+                let result = try add(group, ready)
+                let skipped = result.skipped.count
+                summary.added += Int(result.added)
+                summary.skipped += skipped
+                summary.present += ready.count - Int(result.added) - skipped
+                result.skipped.filter(copies.contains).forEach(remove)
+            } catch {
+                copies.forEach(remove)
+                throw stop ?? error
+            }
+        }
+        if let stop { throw stop }
     }
 
-    /// Returns whether the file was playable.
-    private func importFile(_ file: URL) throws -> Bool {
-        if isInDocuments(file) {
-            return try add([file.path]).added > 0
+    private func remove(_ path: String) {
+        try? manager.removeItem(atPath: path)
+        folders.removeEmptyFolders(above: URL(filePath: path))
+    }
+
+    private func checkSpace(for groups: [ImportGroup]) throws {
+        guard let available = availableSpace() else { return }
+        var needed: Int64 = 0
+        for file in groups.lazy.flatMap(\.files) {
+            if isCancelled() { return }
+            if !isInDocuments(file.url), !isUnchanged(file.url, target(for: file)) {
+                needed += Int64(size(of: file.url) ?? 0)
+            }
         }
-        let (copy, isNew) = try copyToMusic(file)
+        if needed > 0, needed + Self.reserve > available {
+            throw NotEnoughSpace(needed: needed, available: max(0, available - Self.reserve))
+        }
+    }
+
+    /// The file inside the app, copied there if necessary.
+    private func provide(_ file: ImportFile) throws -> (path: String, isNew: Bool) {
+        if isInDocuments(file.url) { return (file.url.path, false) }
+        let wanted = target(for: file)
+        // Spares reading the file again when an import is continued.
+        if isUnchanged(file.url, wanted) { return (wanted.path, false) }
+
+        let folder = wanted.deletingLastPathComponent()
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Copied under a temporary name first, so that an interrupted
+        // import never leaves half a track behind under its real name.
+        let temporary = folders.music.appending(path: ".import-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: temporary) }
         do {
-            let playable = try add([copy.path]).added > 0
-            if !playable && isNew { try? manager.removeItem(at: copy) }
-            return playable
+            try coordinatedCopy(from: file.url, to: temporary)
         } catch {
-            if isNew { try? manager.removeItem(at: copy) }
+            folders.removeEmptyFolders(above: wanted)
             throw error
         }
+
+        let name = wanted.deletingPathExtension().lastPathComponent
+        var target = wanted
+        var number = 1
+        while manager.fileExists(atPath: target.path) {
+            if manager.contentsEqual(atPath: temporary.path, andPath: target.path) {
+                return (target.path, false)
+            }
+            number += 1
+            target = folder.appending(path: "\(name) \(number).mp3")
+        }
+        try manager.moveItem(at: temporary, to: target)
+        return (target.path, true)
     }
 
-    private func mp3Files(at url: URL) -> [URL] {
-        var isDirectory: ObjCBool = false
-        guard manager.fileExists(atPath: url.path, isDirectory: &isDirectory),
-            isDirectory.boolValue
-        else { return [url] }
-        let found = manager.enumerator(
-            at: url, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-        return (found?.compactMap { $0 as? URL } ?? [])
-            .filter { $0.pathExtension.lowercased() == "mp3" }
-            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    private func target(for file: ImportFile) -> URL {
+        file.path.reduce(folders.music) { $0.appending(path: $1) }
+    }
+
+    private func isUnchanged(_ source: URL, _ copy: URL) -> Bool {
+        guard let copied = try? manager.attributesOfItem(atPath: copy.path),
+            let original = try? manager.attributesOfItem(atPath: source.path),
+            let date = original[.modificationDate] as? Date
+        else { return false }
+        return original[.size] as? Int == copied[.size] as? Int
+            && date == copied[.modificationDate] as? Date
+    }
+
+    private func size(of file: URL) -> Int? {
+        try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize
     }
 
     private func isInDocuments(_ file: URL) -> Bool {
         // iOS reports its folders both as /var/… and /private/var/….
         let root = folders.documents.resolvingSymlinksInPath().path
         return file.resolvingSymlinksInPath().path.hasPrefix(root + "/")
-    }
-
-    /// Copies `file`, reusing an identical copy from an earlier import.
-    private func copyToMusic(_ file: URL) throws -> (copy: URL, isNew: Bool) {
-        try manager.createDirectory(at: folders.music, withIntermediateDirectories: true)
-        // Copied under a temporary name first, so that an interrupted
-        // import never leaves half a track behind under its real name.
-        let temporary = folders.music.appending(path: ".import-\(UUID().uuidString)")
-        defer { try? manager.removeItem(at: temporary) }
-        try coordinatedCopy(from: file, to: temporary)
-
-        let name = file.deletingPathExtension().lastPathComponent
-        var number = 1
-        while true {
-            let suffix = number == 1 ? "" : " \(number)"
-            let target = folders.music.appending(path: "\(name)\(suffix).mp3")
-            if !manager.fileExists(atPath: target.path) {
-                try manager.moveItem(at: temporary, to: target)
-                return (target, true)
-            }
-            if manager.contentsEqual(atPath: temporary.path, andPath: target.path) {
-                return (target, false)
-            }
-            number += 1
-        }
     }
 
     /// Downloads the file first if it only exists in iCloud.
@@ -124,9 +206,7 @@ struct Importer {
         if let error = copyError ?? coordinationError { throw error }
     }
 
-    /// Whether every following file would fail as well.
-    private static func stopsImport(_ error: Error) -> Bool {
-        if error is AppError { return true }
+    private static func isStorageFull(_ error: Error) -> Bool {
         if let error = error as? CocoaError, error.code == .fileWriteOutOfSpace { return true }
         let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
         return [error as NSError, underlying].contains {

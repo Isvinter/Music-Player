@@ -1,7 +1,7 @@
 import Foundation
 
 /// Where the app keeps its files.
-struct Folders {
+struct Folders: Sendable {
     /// Visible in the Files app.
     let documents: URL
     /// Playlists, stations and settings.
@@ -9,6 +9,17 @@ struct Folders {
 
     /// Imported tracks.
     var music: URL { documents.appending(path: "Musik", directoryHint: .isDirectory) }
+
+    /// Removes the folders `file` was in, up to the music folder, as far as
+    /// they are empty.
+    func removeEmptyFolders(above file: URL) {
+        let root = music.resolvingSymlinksInPath().path + "/"
+        var folder = file.deletingLastPathComponent().resolvingSymlinksInPath()
+        // rmdir refuses folders that are not empty.
+        while folder.path.hasPrefix(root), rmdir(folder.path) == 0 {
+            folder.deleteLastPathComponent()
+        }
+    }
 
     static func standard() throws -> Folders {
         let manager = FileManager.default

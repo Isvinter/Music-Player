@@ -40,13 +40,18 @@ final class SmokeTests: XCTestCase {
         playPause.tap()
         expect(playPause, "label == 'Pause'")
 
+        // Back to the start, so that the short file does not end meanwhile.
+        let seekBar = app.descendants(matching: .any)["seekBar"].firstMatch
+        seekBar.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).press(
+            forDuration: 0.05,
+            thenDragTo: seekBar.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)))
+        XCTAssertLessThanOrEqual(seconds(position.label), 3, "did not seek")
+        let left = seconds(position.label)
         XCUIDevice.shared.press(.home)
-        let left = seconds(paused)
         Thread.sleep(forTimeInterval: 3)
         app.activate()
         XCTAssertGreaterThanOrEqual(seconds(position.label), left + 3, "stopped in background")
 
-        app.sliders.firstMatch.adjust(toNormalizedSliderPosition: 0.1)
         app.swipeDown(velocity: .fast)
         expect(position, "exists == false")
     }

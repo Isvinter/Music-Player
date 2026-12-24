@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// The tracks of one playlist.
 struct PlaylistView: View {
@@ -8,10 +7,7 @@ struct PlaylistView: View {
     @State private var tracks: [TrackInfo] = []
     @State private var selection: Set<String> = []
     @State private var editMode = EditMode.inactive
-    @State private var showsImporter = false
-    /// Folders have a picker of their own: in a mixed one, tapping a folder
-    /// only opens it, and choosing it is hard to discover.
-    @State private var importsFolders = false
+    @State private var showsBrowser = false
 
     var body: some View {
         List(selection: $selection) {
@@ -34,9 +30,9 @@ struct PlaylistView: View {
                 ContentUnavailableView {
                     Label("Keine Titel", systemImage: "music.note")
                 } description: {
-                    Text("Importiere MP3-Dateien oder ganze Ordner aus der Dateien-App.")
+                    Text("Importiere MP3-Dateien oder ganze Ordner.")
                 } actions: {
-                    Menu("Musik importieren") { importButtons }
+                    Button("Musik importieren") { showsBrowser = true }
                         .buttonStyle(.bordered)
                 }
             }
@@ -52,7 +48,7 @@ struct PlaylistView: View {
                     }
                     .disabled(selection.isEmpty)
                 } else {
-                    Menu("Musik importieren", systemImage: "plus") { importButtons }
+                    Button("Musik importieren", systemImage: "plus") { showsBrowser = true }
                         .disabled(model.importProgress != nil)
                 }
                 Button(editMode.isEditing ? "Fertig" : "Bearbeiten") {
@@ -62,30 +58,10 @@ struct PlaylistView: View {
                 .disabled(tracks.isEmpty && !editMode.isEditing)
             }
         }
-        .fileImporter(
-            isPresented: $showsImporter, allowedContentTypes: importsFolders ? [.folder] : [.mp3],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                Task { await model.importFiles(urls, into: id) }
-            case .failure(let error):
-                model.show(error.localizedDescription)
-            }
+        .sheet(isPresented: $showsBrowser) {
+            MusicBrowser(playlist: model.playlists.first { $0.id == id })
         }
         .onChange(of: model.tracksVersion, initial: true) { tracks = model.tracks(in: id) }
-    }
-
-    @ViewBuilder
-    private var importButtons: some View {
-        Button("Ordner mit Unterordnern", systemImage: "folder") {
-            importsFolders = true
-            showsImporter = true
-        }
-        Button("Einzelne Dateien", systemImage: "music.note") {
-            importsFolders = false
-            showsImporter = true
-        }
     }
 
     @ViewBuilder

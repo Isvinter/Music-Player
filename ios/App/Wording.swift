@@ -3,6 +3,9 @@ import Foundation
 /// German texts for everything the core reports.
 enum Wording {
     static func text(for error: Error) -> String {
+        if let error = error as? NotEnoughSpace {
+            return "Zu wenig Speicher: Die Auswahl braucht \(size(error.needed)), frei sind \(size(error.available))."
+        }
         guard let error = error as? AppError else { return error.localizedDescription }
         switch error {
         case .NotFound: return "Der Eintrag existiert nicht mehr."
@@ -45,10 +48,25 @@ enum Wording {
     }
 
     static func text(for summary: ImportSummary) -> String {
+        if let error = summary.stoppedBy as? NotEnoughSpace { return text(for: error) }
         var parts = ["\(summary.added) importiert"]
+        if summary.playlists > 1 { parts[0] += " in \(summary.playlists) Playlists" }
+        if summary.present > 0 { parts.append("\(summary.present) schon vorhanden") }
         if summary.skipped > 0 { parts.append("\(summary.skipped) übersprungen") }
         let text = parts.joined(separator: ", ")
-        guard let error = summary.stoppedBy else { return text }
-        return "Import abgebrochen (\(text)): \(self.text(for: error))"
+        if let error = summary.stoppedBy {
+            return "Import abgebrochen (\(text)): \(self.text(for: error))"
+        }
+        return summary.cancelled ? "Import abgebrochen: \(text)" : text
+    }
+
+    /// "3 Ordner, 1 Titel"
+    static func count(folders: Int, files: Int) -> String {
+        [folders > 0 ? "\(folders) Ordner" : nil, files > 0 ? "\(files) Titel" : nil]
+            .compactMap { $0 }.joined(separator: ", ")
+    }
+
+    private static func size(_ bytes: Int64) -> String {
+        bytes.formatted(.byteCount(style: .file))
     }
 }

@@ -95,17 +95,23 @@ private struct ImportProgressView: View {
 
     var body: some View {
         if let progress = model.importProgress {
-            ProgressView(
-                value: Double(progress.done), total: Double(max(progress.total, 1))
-            ) {
-                Text(
-                    progress.total == 0
-                        ? "Import wird vorbereitet …"
-                        : "Importiere \(progress.done) von \(progress.total)"
-                )
-                .font(.subheadline)
+            HStack {
+                ProgressView(
+                    value: Double(progress.done), total: Double(max(progress.total, 1))
+                ) {
+                    Text(
+                        progress.total == 0
+                            ? "Import wird vorbereitet …"
+                            : "Importiere \(progress.done) von \(progress.total)"
+                    )
+                    .font(.subheadline)
+                }
+                Button("Import abbrechen", systemImage: "xmark") { model.cancelImport() }
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
             }
-            .padding(12)
+            .padding(.leading, 12)
+            .padding(.vertical, 6)
             .background(Theme.surface, in: .rect(cornerRadius: 12))
         }
     }

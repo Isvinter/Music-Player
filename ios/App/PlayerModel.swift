@@ -35,7 +35,9 @@ final class PlayerModel {
         let text: String
     }
 
-    @ObservationIgnored private let folders: Folders
+    let folders: Folders
+    let sources = MusicSources()
+    @ObservationIgnored private var importTask: Task<ImportSummary, Never>?
     @ObservationIgnored private let library: Library
     @ObservationIgnored private let controller: PlayerController
     @ObservationIgnored private var session: AudioSession!
@@ -188,35 +190,87 @@ final class PlayerModel {
 
     func deleteUnusedFiles() {
         let failed = unusedFiles.filter { path in
-            (try? FileManager.default.removeItem(atPath: path)) == nil
+            guard (try? FileManager.default.removeItem(atPath: path)) != nil else { return true }
+            folders.removeEmptyFolders(above: URL(filePath: path))
+            return false
         }
         unusedFiles = []
         if !failed.isEmpty { show("\(failed.count) Dateien ließen sich nicht löschen.") }
     }
 
-    func importFiles(_ urls: [URL], into playlist: String) async {
-        guard importProgress == nil else {
+    /// Imports in the background; see `importProgress`.
+    func startImport(_ items: [ImportItem], to target: ImportTarget) {
+        guard importTask == nil else {
             show("Es läuft bereits ein Import.")
             return
         }
         importProgress = ImportProgress()
         // With the display off iOS would suspend the app in a long import.
         UIApplication.shared.isIdleTimerDisabled = true
-        defer { UIApplication.shared.isIdleTimerDisabled = false }
         let (updates, continuation) = AsyncStream.makeStream(
             of: ImportProgress.self, bufferingPolicy: .bufferingNewest(1))
         let work = Task.detached(priority: .userInitiated) { [folders, library] in
             defer { continuation.finish() }
-            let importer = Importer(folders: folders) { paths in
-                try library.addTracks(playlistId: playlist, paths: paths)
+            return Self.runImport(items, to: target, folders: folders, library: library) {
+                continuation.yield($0)
             }
-            return importer.run(urls) { continuation.yield($0) }
         }
-        for await progress in updates { importProgress = progress }
-        let summary = await work.value
-        importProgress = nil
-        reloadLibrary()
-        show(Wording.text(for: summary))
+        importTask = work
+        Task {
+            for await progress in updates { importProgress = progress }
+            let summary = await work.value
+            importTask = nil
+            importProgress = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+            reloadLibrary()
+            show(Wording.text(for: summary))
+        }
+    }
+
+    /// Ends the import after the current file. What was imported stays.
+    func cancelImport() {
+        importTask?.cancel()
+    }
+
+    nonisolated private static func runImport(
+        _ items: [ImportItem], to target: ImportTarget, folders: Folders, library: Library,
+        onProgress: (ImportProgress) -> Void
+    ) -> ImportSummary {
+        // Single files from the system's picker are only readable between
+        // these calls.
+        let accessed = items.map(\.url).filter { $0.startAccessingSecurityScopedResource() }
+        defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
+
+        let groups = ImportPlan.groups(for: items, target: target) { Task.isCancelled }
+        var importer = Importer(folders: folders)
+        importer.isCancelled = { Task.isCancelled }
+
+        var known = Dictionary(
+            library.playlists().map { ($0.name, $0.id) }, uniquingKeysWith: { first, _ in first })
+        return importer.run(groups, onProgress: onProgress) { group, paths in
+            guard let name = group.playlist else {
+                guard case .playlist(let id) = target else { throw AppError.NotFound }
+                return try library.addTracks(playlistId: id, paths: paths)
+            }
+            // Importing an album again completes its playlist.
+            if let id = known[name] {
+                return try library.addNewTracks(playlistId: id, paths: paths)
+            }
+            let id = try library.createPlaylist(name: name).id
+            let result: AddResult
+            do {
+                result = try library.addNewTracks(playlistId: id, paths: paths)
+            } catch {
+                _ = try? library.deletePlaylist(playlistId: id)
+                throw error
+            }
+            if result.added > 0 {
+                known[name] = id
+            } else {
+                _ = try library.deletePlaylist(playlistId: id)
+            }
+            return result
+        }
     }
 
     // MARK: Stations
@@ -292,7 +346,9 @@ final class PlayerModel {
     }
 
     private func reloadLibrary() {
-        playlists = library.playlists()
+        playlists = library.playlists().sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
         stations = library.stations()
         presets = library.presets()
         visualizer = library.visualizer()

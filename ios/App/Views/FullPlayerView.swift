@@ -101,28 +101,51 @@ private struct ModeButtonStyle: ButtonStyle {
     }
 }
 
+/// Not a system slider: that sometimes does not report the end of a drag,
+/// and then the player would not seek.
 private struct SeekBar: View {
     @Environment(PlayerModel.self) private var model
-    /// Where the finger is, while dragging.
-    @State private var dragged: Double?
+    /// Where the finger is. Resets by itself, even if a drag is cancelled.
+    @GestureState private var dragged: Double?
+
+    private static let knob: CGFloat = 20
 
     var body: some View {
         let duration = model.duration ?? 0
         let position = min(dragged ?? model.position, duration)
-        VStack(spacing: 4) {
-            Slider(
-                value: Binding(get: { position }, set: { dragged = $0 }),
-                in: 0...max(duration, 1)
-            ) {
-                Text("Position")
-            } onEditingChanged: { editing in
-                if !editing, let target = dragged {
-                    model.seek(to: target)
-                    dragged = nil
+        VStack(spacing: 0) {
+            GeometryReader { area in
+                let travel = area.size.width - Self.knob
+                let offset = duration > 0 ? travel * position / duration : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Theme.separator).frame(height: 5)
+                    Capsule().fill(Theme.accent).frame(width: offset + Self.knob / 2, height: 5)
+                    Circle().fill(Theme.accent)
+                        .frame(width: Self.knob, height: Self.knob)
+                        .scaleEffect(dragged == nil ? 1 : 1.3)
+                        .offset(x: offset)
                 }
+                .frame(maxHeight: .infinity)
+                .contentShape(.rect)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($dragged) { drag, dragged, _ in
+                            dragged = Self.time(at: drag.location.x, travel, duration)
+                        }
+                        .onEnded { drag in
+                            model.seek(to: Self.time(at: drag.location.x, travel, duration))
+                        })
             }
+            .frame(height: 44)
             .disabled(duration == 0)
+            .accessibilityElement()
+            .accessibilityLabel("Position")
+            .accessibilityIdentifier("seekBar")
             .accessibilityValue("\(formatTime(position)) von \(formatTime(duration))")
+            .accessibilityAdjustableAction { direction in
+                let step = direction == .increment ? 10.0 : -10.0
+                model.seek(to: min(max(model.position + step, 0), duration))
+            }
             HStack {
                 Text(formatTime(position)).accessibilityIdentifier("position")
                 Spacer()
@@ -131,5 +154,10 @@ private struct SeekBar: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(Theme.secondaryText)
         }
+    }
+
+    private static func time(at x: CGFloat, _ travel: CGFloat, _ duration: Double) -> Double {
+        guard travel > 0 else { return 0 }
+        return min(max((x - knob / 2) / travel, 0), 1) * duration
     }
 }
