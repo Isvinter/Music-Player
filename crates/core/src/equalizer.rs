@@ -75,6 +75,37 @@ impl Equalizer {
         }
     }
 
+    /// Largest gain (linear, at least `1.0`) the active bands produce
+    /// together at any audible frequency. Neighbouring bands overlap, so
+    /// this can exceed the highest single band gain.
+    pub fn peak_gain(&self) -> f32 {
+        const STEPS: usize = 256;
+        const LOWEST_HZ: f32 = 20.0;
+        let nyquist = self.sample_rate as f32 / 2.0;
+        if nyquist <= LOWEST_HZ {
+            return 1.0;
+        }
+        let bands: Vec<Coefficients<f32>> = (0..Self::FREQUENCIES.len())
+            .filter(|&band| self.gains_db[band] != 0.0)
+            .map(|band| {
+                make_coefficients(
+                    Self::FREQUENCIES[band],
+                    self.gains_db[band],
+                    self.sample_rate,
+                )
+            })
+            .collect();
+        (0..STEPS)
+            .map(|step| {
+                let hz = LOWEST_HZ * (nyquist / LOWEST_HZ).powf(step as f32 / STEPS as f32);
+                bands
+                    .iter()
+                    .map(|band| magnitude_at(band, hz / self.sample_rate as f32))
+                    .product()
+            })
+            .fold(1.0, f32::max)
+    }
+
     fn run_channel(&mut self, channel: usize, sample: f32) -> f32 {
         let mut value = sample;
         for band in 0..Self::FREQUENCIES.len() {
@@ -111,6 +142,20 @@ impl Default for Equalizer {
     fn default() -> Equalizer {
         Equalizer::new(DEFAULT_SAMPLE_RATE)
     }
+}
+
+/// Magnitude response of one biquad at `cycles` per sample. Computed in
+/// `f64`: low bands subtract nearly equal numbers.
+fn magnitude_at(filter: &Coefficients<f32>, cycles: f32) -> f32 {
+    let omega = 2.0 * std::f64::consts::PI * f64::from(cycles);
+    let (sin1, cos1) = omega.sin_cos();
+    let (sin2, cos2) = (2.0 * omega).sin_cos();
+    let magnitude = |c0: f64, c1: f32, c2: f32| {
+        let (c1, c2) = (f64::from(c1), f64::from(c2));
+        (c0 + c1 * cos1 + c2 * cos2).hypot(c1 * sin1 + c2 * sin2)
+    };
+    (magnitude(f64::from(filter.b0), filter.b1, filter.b2) / magnitude(1.0, filter.a1, filter.a2))
+        as f32
 }
 
 /// Identity coefficients (y = x), used as a safe fallback when a band

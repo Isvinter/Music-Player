@@ -56,6 +56,9 @@ fn equalizer_at_rate(gains_db: [f32; 10], sample_rate: u32) -> Equalizer {
 /// DSP state shared between the owner thread and the cpal callback.
 struct DspState {
     equalizer: Equalizer,
+    /// Attenuation that makes room for boosted EQ bands, so a full-scale
+    /// signal does not clip.
+    headroom: f32,
     volume: f32,
 }
 
@@ -63,6 +66,7 @@ impl DspState {
     fn new(sample_rate: u32) -> DspState {
         DspState {
             equalizer: Equalizer::new(sample_rate),
+            headroom: 1.0,
             volume: 1.0,
         }
     }
@@ -71,10 +75,16 @@ impl DspState {
         self.volume = clamp_volume(volume);
     }
 
-    /// Replaces the equalizer with `eq` rebuilt at this DSP state's
-    /// sample rate (the device rate), preserving its gains.
+    /// Takes over the gains of `eq` at this DSP state's sample rate (the
+    /// device rate). Only changed bands are touched and the filters keep
+    /// their state, so dragging a slider does not click.
     fn set_eq(&mut self, eq: &Equalizer) {
-        self.equalizer = equalizer_at_rate(eq.gains_db, self.equalizer.sample_rate);
+        for (band, &gain) in eq.gains_db.iter().enumerate() {
+            if self.equalizer.gains_db[band] != gain {
+                self.equalizer.set_gain(band, gain);
+            }
+        }
+        self.headroom = 1.0 / self.equalizer.peak_gain();
     }
 
     /// Rebuilds the equalizer at `sample_rate`, preserving its gains
@@ -86,12 +96,13 @@ impl DspState {
             return;
         }
         self.equalizer = equalizer_at_rate(self.equalizer.gains_db, sample_rate);
+        self.headroom = 1.0 / self.equalizer.peak_gain();
     }
 
-    /// Equalizer, then linear volume, in place.
+    /// Equalizer, then headroom and linear volume, in place.
     fn process(&mut self, samples: &mut [f32]) {
         self.equalizer.process(samples);
-        let volume = self.volume;
+        let volume = self.volume * self.headroom;
         for sample in samples.iter_mut() {
             *sample *= volume;
         }
@@ -235,6 +246,16 @@ impl LinearResampler {
         }
     }
 
+    /// Source frames that must be pushed so that `drain` can produce
+    /// `output_frames`. Counts what is already queued, so nothing piles
+    /// up from one callback to the next.
+    fn missing_frames(&self, output_frames: usize) -> usize {
+        let last = f64::from(self.position)
+            + output_frames.saturating_sub(1) as f64 * f64::from(self.ratio);
+        // Two neighbours for the last output frame, plus one for rounding.
+        (last as usize + 3).saturating_sub(self.frames.len())
+    }
+
     /// Produces up to `max_frames` interpolated stereo frames.
     fn drain(&mut self, max_frames: usize) -> Vec<f32> {
         let mut output = Vec::with_capacity(max_frames * 2);
@@ -336,7 +357,7 @@ impl OutputProcessor {
 
         // Pull from the ring buffer. A source rate of 0 means no
         // track is loaded; treat it like an empty buffer.
-        let (source_rate, read) = {
+        let read = {
             let Ok(slot) = self.source.lock() else {
                 return;
             };
@@ -350,37 +371,30 @@ impl OutputProcessor {
             if source_rate == 0 {
                 return;
             }
-            let needed_frames = if source_rate == self.device_sample_rate {
-                output_frames
-            } else {
-                ((output_frames as f32) * (source_rate as f32 / self.device_sample_rate as f32))
-                    .ceil() as usize
-                    + 4
-            };
-            let mut scratch = vec![0.0_f32; needed_frames * 2];
-            let read = source.read_samples(&mut scratch) & !1;
-            (
-                source_rate,
-                scratch.into_iter().take(read).collect::<Vec<f32>>(),
-            )
-        };
-        if read.is_empty() {
-            return;
-        }
-
-        let stereo = if source_rate == self.device_sample_rate {
-            read
-        } else {
-            let resampler_needed = self.resampler.as_ref().is_none_or(|resampler| {
+            if source_rate == self.device_sample_rate {
+                // Drop leftovers, so they cannot leak into a later track.
+                self.resampler = None;
+            } else if self.resampler.as_ref().is_none_or(|resampler| {
                 resampler.source_rate != source_rate
                     || resampler.target_rate != self.device_sample_rate
-            });
-            if resampler_needed {
+            }) {
                 self.resampler = Some(LinearResampler::new(source_rate, self.device_sample_rate));
             }
-            let resampler = self.resampler.as_mut().expect("resampler just created");
-            resampler.push(&read);
-            resampler.drain(output_frames)
+            let needed_frames = self.resampler.as_ref().map_or(output_frames, |resampler| {
+                resampler.missing_frames(output_frames)
+            });
+            let mut samples = vec![0.0_f32; needed_frames * 2];
+            let read = source.read_samples(&mut samples) & !1;
+            samples.truncate(read);
+            samples
+        };
+
+        let stereo = match self.resampler.as_mut() {
+            None => read,
+            Some(resampler) => {
+                resampler.push(&read);
+                resampler.drain(output_frames)
+            }
         };
         if stereo.is_empty() {
             return;
@@ -986,5 +1000,82 @@ mod tests {
         assert_eq!(output.volume(), 0.5);
         // Dropping the output stops the stream.
         drop(output);
+    }
+
+    #[test]
+    fn resample_zieht_nur_so_viel_quelle_wie_noetig() {
+        let mut source = AudioSource::new();
+        source
+            .play(&PlaySource::File(fixture_path()))
+            .expect("play should succeed");
+        let handle = Arc::new(Mutex::new(source));
+        let dsp = Arc::new(Mutex::new(DspState::new(48_000)));
+        let snapshot = Arc::new(Mutex::new(vec![0.0_f32; SPECTRUM_BINS]));
+        let slot: SharedSource = Arc::new(Mutex::new(Some(Arc::clone(&handle))));
+        let mut processor = OutputProcessor::new(48_000, 2, slot, dsp, snapshot);
+
+        // 5 s of output in small callbacks, slow enough for the decoder.
+        let mut output = vec![0.0_f32; 512 * 2];
+        for _ in 0..469 {
+            processor.render(&mut output);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let backlog = processor.resampler.as_ref().unwrap().frames.len();
+        assert!(backlog <= 4, "resampler hoards {backlog} frames");
+        let position = handle.lock().unwrap().position();
+        assert!((4.9..5.1).contains(&position), "consumed {position} s");
+    }
+
+    #[test]
+    fn angehobener_eq_uebersteuert_nicht() {
+        let mut eq = Equalizer::new(48_000);
+        for (band, gain) in [6.0, 5.0, 4.0, 2.0, 1.0].into_iter().enumerate() {
+            eq.set_gain(band, gain);
+        }
+        let mut dsp = DspState::new(48_000);
+        dsp.set_eq(&eq);
+        for freq in [31.0, 45.0, 62.0, 125.0, 1000.0] {
+            let mut samples = stereo_sine(freq, 48_000, 48_000, 1.0);
+            dsp.process(&mut samples);
+            let peak = samples[48_000..]
+                .iter()
+                .fold(0.0_f32, |a, b| a.max(b.abs()));
+            assert!(peak <= 1.01, "{freq} Hz peaks at {peak}");
+        }
+    }
+
+    #[test]
+    fn abgesenkter_eq_wird_nicht_zusaetzlich_leiser() {
+        let mut eq = Equalizer::new(48_000);
+        eq.set_gain(0, -12.0);
+        let mut dsp = DspState::new(48_000);
+        dsp.set_eq(&eq);
+        let mut samples = stereo_sine(4000.0, 48_000, 48_000, 0.5);
+        dsp.process(&mut samples);
+        let peak = samples[48_000..]
+            .iter()
+            .fold(0.0_f32, |a, b| a.max(b.abs()));
+        assert!((0.49..=0.51).contains(&peak), "peak {peak}");
+    }
+
+    #[test]
+    fn set_eq_behaelt_den_filterzustand() {
+        // Re-applying the same gains mid-signal must not be audible.
+        let mut eq = Equalizer::new(48_000);
+        eq.set_gain(1, 9.0);
+        let render = |reapply: bool| {
+            let mut dsp = DspState::new(48_000);
+            dsp.set_eq(&eq);
+            let mut samples = stereo_sine(62.0, 48_000, 4_000, 0.5);
+            let (first, second) = samples.split_at_mut(4_000);
+            dsp.process(first);
+            if reapply {
+                dsp.set_eq(&eq);
+            }
+            dsp.process(second);
+            samples
+        };
+        assert_eq!(render(true), render(false));
     }
 }
