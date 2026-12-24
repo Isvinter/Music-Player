@@ -1,0 +1,4 @@
+// Signing: put "DEVELOPMENT_TEAM = <your team id>" into Local.xcconfig,
+// which is not checked in.
+APP_BUNDLE_ID = de.isvinter.mp3player
+#include? "Local.xcconfig"

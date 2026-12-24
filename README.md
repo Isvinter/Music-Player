@@ -61,6 +61,21 @@ ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=stereo -t 10 \
   -codec:a libmp3lame -b:a 128k tests/fixtures/silence-10s.mp3
 ```
 
+## iOS-App
+
+Die App unter `ios/` nutzt denselben Rust-Kern über `crates/ffi`. Bauen
+geht nur auf einem Mac (Apple Silicon) mit Xcode und
+[XcodeGen](https://github.com/yonaskolb/XcodeGen):
+
+```bash
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+cd ios
+echo "DEVELOPMENT_TEAM = <Team-ID>" > Local.xcconfig  # nur fürs Gerät
+./build-core.sh   # nach jeder Änderung unter crates/
+xcodegen          # nach neuen oder entfernten Swift-Dateien
+open MP3Player.xcodeproj
+```
+
 ## Persistenz
 
 Playlists und Einstellungen werden als JSON im App-Data-Verzeichnis
@@ -98,5 +113,4 @@ docs/superpowers/          # Spec und Implementierungsplan
 - Gapless, Crossfade, Wiedergabegeschwindigkeit
 - Internet-Radio: nur MP3, keine Verzeichnisse/Suche, keine HLS/AAC/OGG,
   keine Now-Playing-Anzeige
-- Mobile Implementierung (nur portierbare Architektur)
 - Themes / helle Ansicht

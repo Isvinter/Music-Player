@@ -127,21 +127,20 @@ impl Library {
         playlist_id: String,
         paths: Vec<String>,
     ) -> Result<AddResult, AppError> {
-        let mut tracks = Vec::new();
-        let mut skipped = Vec::new();
-        for path in paths {
-            // iOS reports its folders both as /var/… and /private/var/….
-            match std::fs::canonicalize(&path).and_then(|real| Decoder::open(&real).map(|_| real)) {
-                Ok(real) => tracks.push(load_track(&real)),
-                Err(_) => skipped.push(path),
-            }
-        }
-        let added = tracks.len() as u32;
-        self.change_playlist(&playlist_id, |playlist| {
-            playlist.tracks.extend(tracks);
-            Ok(())
-        })?;
-        Ok(AddResult { added, skipped })
+        self.add(&playlist_id, paths, &HashSet::new())
+    }
+
+    /// Like [`Library::add_tracks`], but leaves out files the playlist
+    /// already contains, so that an import can be repeated or continued.
+    /// Those count neither as added nor as skipped.
+    pub fn add_new_tracks(
+        &self,
+        playlist_id: String,
+        paths: Vec<String>,
+    ) -> Result<AddResult, AppError> {
+        let playlist = self.playlist(&playlist_id).ok_or(AppError::NotFound)?;
+        let present = playlist.tracks.into_iter().map(|track| track.path);
+        self.add(&playlist_id, paths, &present.collect())
     }
 
     /// Removes tracks from a playlist but no music. Returns unused files
@@ -328,6 +327,34 @@ impl Library {
 }
 
 impl Library {
+    fn add(
+        &self,
+        playlist_id: &str,
+        paths: Vec<String>,
+        present: &HashSet<PathBuf>,
+    ) -> Result<AddResult, AppError> {
+        let mut tracks = Vec::new();
+        let mut skipped = Vec::new();
+        for path in paths {
+            // iOS reports its folders both as /var/… and /private/var/….
+            match std::fs::canonicalize(&path) {
+                Ok(real) if present.contains(&real) => {}
+                Ok(real) if Decoder::open(&real).is_ok() => tracks.push(load_track(&real)),
+                _ => skipped.push(path),
+            }
+        }
+        let added = tracks.len() as u32;
+        if added > 0 {
+            self.change_playlist(playlist_id, |playlist| {
+                playlist.tracks.extend(tracks);
+                Ok(())
+            })?;
+        } else {
+            self.playlist(playlist_id).ok_or(AppError::NotFound)?;
+        }
+        Ok(AddResult { added, skipped })
+    }
+
     pub(crate) fn playlist(&self, id: &str) -> Option<Playlist> {
         let playlists = lock(&self.playlists);
         let index = position(&playlists, id).ok()?;

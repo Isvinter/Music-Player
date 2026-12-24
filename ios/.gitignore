@@ -1,0 +1,7 @@
+# Created by build-core.sh and xcodegen
+Generated/
+MP3Player.xcodeproj/
+App/Info.plist
+# Personal signing team
+Local.xcconfig
+build/

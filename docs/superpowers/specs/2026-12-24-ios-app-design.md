@@ -1,6 +1,7 @@
 # iOS-App — Design
 
-**Status:** Freigegeben am 2026-12-24. Etappen 1 und 2 sind umgesetzt.
+**Status:** Freigegeben am 2026-12-24. Etappen 1 bis 5 sind
+umgesetzt; die Tests von Hand am iPhone stehen noch aus.
 **Betroffen:** `crates/core` (Anpassungen), neues Crate `crates/ffi`,
 neues Xcode-Projekt unter `ios/`. Die Desktop-App bleibt funktionsgleich.
 
@@ -44,8 +45,15 @@ Nach unten wischen schließt sie.
 - Liste aller Playlists; anlegen, umbenennen, löschen (mit Rückfrage).
 - In einer Playlist: Tippen spielt ab diesem Titel, Wischen entfernt,
   „Bearbeiten“ erlaubt Umordnen und Mehrfachauswahl.
-- „+“ öffnet die Dateiauswahl für Dateien oder ganze Ordner. Der
-  Import läuft im Hintergrund mit Fortschrittsanzeige.
+- „+“ öffnet einen eigenen Datei-Browser. Er zeigt Ordner, die einmal
+  über den iOS-Dialog freigegeben wurden, und den Ordner der App. Mit
+  „Auswählen“ lassen sich Ordner und Dateien gemischt anhaken, auch über
+  mehrere Ordner hinweg.
+- Ziel ist die offene Playlist, je eine pro Album oder je eine pro
+  gewähltem Ordner. „CD 1“, „CD 2“ usw. zählen zum Album darüber. Gibt es
+  die Album-Playlist schon, kommen nur fehlende Titel hinzu.
+- Der Import läuft im Hintergrund mit Fortschrittsanzeige und lässt sich
+  abbrechen. Reicht der Speicher nicht, beginnt er gar nicht erst.
 - Fehlende Dateien bleiben rot markiert stehen, wie am Desktop.
 
 ### Tab Radio
@@ -151,7 +159,8 @@ der Audiostrom.
 
 - Musik liegt im Dokumente-Ordner der App unter `Musik/`. Er ist in der
   Dateien-App und am Mac im Finder sichtbar, Kopieren per Kabel geht also.
-- Beim Import aus fremden Ordnern wird kopiert. Dateien, die schon im
+- Beim Import aus fremden Ordnern wird samt Ordnerstruktur kopiert
+  (`Musik/Künstler/Album/…`). Dateien, die schon im
   App-Ordner liegen, werden nur eingetragen. Gleicher Name mit gleichem
   Inhalt wird wiederverwendet, mit anderem Inhalt als „Name 2.mp3“
   abgelegt.

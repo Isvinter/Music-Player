@@ -62,6 +62,25 @@ fn defekte_dateien_werden_uebersprungen() {
 }
 
 #[test]
+fn wiederholter_import_ergaenzt_nur_neue_titel() {
+    let dir = TempDir::new();
+    let (first, second) = (dir.mp3("docs/A.mp3"), dir.mp3("docs/B.mp3"));
+    let library = open(&dir);
+    let id = library.create_playlist("P".into()).expect("create").id;
+    library
+        .add_new_tracks(id.clone(), vec![first.clone()])
+        .expect("add");
+
+    let result = library
+        .add_new_tracks(id.clone(), vec![first, second])
+        .expect("add");
+
+    assert_eq!((result.added, result.skipped.len()), (1, 0));
+    let titles: Vec<_> = library.tracks(id).expect("tracks");
+    assert_eq!(titles.len(), 2);
+}
+
+#[test]
 fn verwaiste_datei_wird_erst_mit_dem_letzten_eintrag_gemeldet() {
     let dir = TempDir::new();
     let inside = dir.mp3("docs/A.mp3");

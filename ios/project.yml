@@ -1,0 +1,83 @@
+name: MP3Player
+options:
+  deploymentTarget:
+    iOS: "18.0"
+  developmentLanguage: de
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+settings:
+  base:
+    # UniFFI's generated code is not ready for the Swift 6 mode yet.
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # build-core.sh builds for Apple silicon only.
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+targets:
+  MP3Player:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - path: Generated/player_ffi.swift
+    dependencies:
+      - framework: Generated/PlayerCore.xcframework
+        embed: false
+      - sdk: AudioToolbox.framework
+      - sdk: AVFAudio.framework
+      - sdk: CoreAudio.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_DEBUG_DYLIB: false
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: MP3 Player
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleLocalizations: [de]
+        UIBackgroundModes: [audio]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIUserInterfaceStyle: Dark
+        UILaunchScreen:
+          UIColorName: Background
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+  MP3PlayerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+      - path: ../tests/fixtures/silence-10s.mp3
+        buildPhase: resources
+    dependencies:
+      - target: MP3Player
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).tests
+        GENERATE_INFOPLIST_FILE: true
+  MP3PlayerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - UITests
+      - path: ../tests/fixtures/silence-10s.mp3
+        buildPhase: resources
+    dependencies:
+      - target: MP3Player
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).uitests
+        GENERATE_INFOPLIST_FILE: true
+schemes:
+  MP3Player:
+    build:
+      targets:
+        MP3Player: all
+    test:
+      targets: [MP3PlayerTests, MP3PlayerUITests]
