@@ -8,8 +8,6 @@ use crate::theme;
 pub const MIN_COLUMN_WIDTH: f32 = 48.0;
 /// Width the stretching first column keeps when the window gets narrow.
 const MIN_FIRST_WIDTH: f32 = 80.0;
-/// Widest stored width accepted from the settings file.
-const MAX_COLUMN_WIDTH: f32 = 4_000.0;
 
 /// Distance from a boundary at which it can be grabbed.
 const GRAB_DISTANCE: f32 = 6.0;
@@ -36,16 +34,6 @@ pub fn move_boundary(widths: &mut [f32], boundary: usize, delta: f32) {
     let delta = delta.clamp(lowest, highest);
     widths[boundary] += delta;
     widths[boundary + 1] -= delta;
-}
-
-/// Replaces stored widths that make no sense by their default.
-pub fn sanitize(stored: &mut [f32], defaults: &[f32]) {
-    for (width, default) in stored.iter_mut().zip(defaults) {
-        // Shrunk columns of a narrow window may be below the drag minimum.
-        if !(1.0..=MAX_COLUMN_WIDTH).contains(width) {
-            *width = *default;
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -168,13 +156,6 @@ mod tests {
         move_boundary(&mut widths, 1, -900.0);
         assert_eq!(widths[1], MIN_COLUMN_WIDTH);
         assert_eq!(widths.iter().sum::<f32>(), 600.0);
-    }
-
-    #[test]
-    fn unbrauchbare_breiten_werden_ersetzt() {
-        let mut stored = [f32::NAN, -5.0, 120.0];
-        sanitize(&mut stored, &[190.0, 191.0, 64.0]);
-        assert_eq!(stored, [190.0, 191.0, 120.0]);
     }
 
     #[test]

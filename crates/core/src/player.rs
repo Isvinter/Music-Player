@@ -82,6 +82,21 @@ pub trait PlaybackEngine {
     fn take_stream_failed(&self) -> bool {
         false
     }
+    /// Whether the output device or its stream was lost and has to be
+    /// rebuilt. Consumes the flag.
+    fn take_output_failure(&self) -> bool {
+        false
+    }
+    /// Reopens the output on the current default device.
+    fn rebuild_output(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Stops the output stream to save power; `play` and `resume` start
+    /// it again.
+    fn suspend_output(&mut self) {}
+    /// Switches the FFT for [`PlaybackEngine::spectrum_snapshot`] on or
+    /// off, so nothing is computed while no visualizer is visible.
+    fn set_spectrum_enabled(&mut self, _enabled: bool) {}
     /// Latest FFT spectrum, or an empty vector when the engine has none
     /// (e.g. a mock). Real engines return [`PlayerOutput::spectrum_snapshot`].
     fn spectrum_snapshot(&self) -> Vec<f32> {
@@ -116,6 +131,7 @@ impl OutputEngine {
 
 impl PlaybackEngine for OutputEngine {
     fn play(&mut self, source: &PlaySource) -> io::Result<()> {
+        self.output.wake();
         self.lock_source().play(source)
     }
 
@@ -124,6 +140,7 @@ impl PlaybackEngine for OutputEngine {
     }
 
     fn resume(&mut self) {
+        self.output.wake();
         self.lock_source().resume();
     }
 
@@ -177,6 +194,22 @@ impl PlaybackEngine for OutputEngine {
 
     fn set_eq(&mut self, eq: &Equalizer) {
         self.output.set_eq(eq);
+    }
+
+    fn take_output_failure(&self) -> bool {
+        self.output.take_failure()
+    }
+
+    fn rebuild_output(&mut self) -> io::Result<()> {
+        self.output.rebuild()
+    }
+
+    fn suspend_output(&mut self) {
+        self.output.suspend();
+    }
+
+    fn set_spectrum_enabled(&mut self, enabled: bool) {
+        self.output.set_spectrum_enabled(enabled);
     }
 
     fn spectrum_snapshot(&self) -> Vec<f32> {
@@ -241,6 +274,8 @@ pub struct Player {
     repeat: Repeat,
     volume: f32,
     message: Option<String>,
+    /// The output was lost and could not be reopened yet.
+    output_lost: bool,
 }
 
 impl Player {
@@ -259,6 +294,7 @@ impl Player {
             repeat: Repeat::Off,
             volume: 1.0,
             message: None,
+            output_lost: false,
         }
     }
 
@@ -294,6 +330,9 @@ impl Player {
     /// fails asynchronously is reported by [`Player::state`] via
     /// [`PlaybackEngine::take_stream_failed`].
     pub fn play_station(&mut self, station: &RadioStation, stations: &[RadioStation]) {
+        if self.output_lost && !self.restore_output() {
+            return;
+        }
         self.station_snapshot = stations.to_vec();
         self.station_position = stations
             .iter()
@@ -309,6 +348,9 @@ impl Player {
     }
 
     fn start_from_queue(&mut self, playlist: &Playlist, mut queue: Queue) {
+        if self.output_lost && !self.restore_output() {
+            return;
+        }
         queue.repeat = self.repeat;
         self.queue = queue;
         self.tracks = playlist.tracks.clone();
@@ -340,7 +382,9 @@ impl Player {
 
     /// Resumes the current track or station; no-op without either.
     pub fn resume(&mut self) {
-        if self.current_track.is_some() || self.current_station.is_some() {
+        if (self.current_track.is_some() || self.current_station.is_some())
+            && (!self.output_lost || self.restore_output())
+        {
             self.engine.resume();
         }
     }
@@ -353,7 +397,7 @@ impl Player {
             return;
         }
         if self.engine.is_paused() {
-            self.engine.resume();
+            self.resume();
         } else {
             self.engine.pause();
         }
@@ -487,6 +531,9 @@ impl Player {
     /// input event. `message` is consumed by the first call that
     /// reports it.
     pub fn state(&mut self) -> PlayerState {
+        if self.engine.take_output_failure() {
+            self.restore_output();
+        }
         // A radio stream that exhausted its connect/reconnect attempts
         // is reported once and clears the station; file playback has no
         // current station, so the `current_track` guard keeps the
@@ -552,6 +599,34 @@ impl Player {
         };
         self.start_playable(id, |queue| queue.next(true), &HashSet::new());
         true
+    }
+
+    /// Stops the output stream while nothing plays, to save power. No-op
+    /// during playback; playing or resuming starts the stream again.
+    pub fn suspend_output(&mut self) {
+        let loaded = self.current_track.is_some() || self.current_station.is_some();
+        if !loaded || self.engine.is_paused() {
+            self.engine.suspend_output();
+        }
+    }
+
+    /// Switches the FFT behind [`Player::spectrum_snapshot`] on or off.
+    pub fn set_spectrum_enabled(&mut self, enabled: bool) {
+        self.engine.set_spectrum_enabled(enabled);
+    }
+
+    /// Reopens a lost output. On failure playback pauses with a message;
+    /// the next resume or play tries again. Returns whether it worked.
+    fn restore_output(&mut self) -> bool {
+        self.output_lost = match self.engine.rebuild_output() {
+            Ok(()) => false,
+            Err(error) => {
+                self.engine.pause();
+                self.message = Some(format!("Audio output lost: {error}"));
+                true
+            }
+        };
+        !self.output_lost
     }
 
     fn stop_current(&mut self) {
@@ -699,6 +774,10 @@ mod tests {
         eq_gains: Option<[f32; 10]>,
         fail_seek: bool,
         stops: usize,
+        output_failed: bool,
+        fail_rebuild: bool,
+        rebuilds: usize,
+        suspended: bool,
     }
 
     impl MockInner {
@@ -722,6 +801,10 @@ mod tests {
                 eq_gains: None,
                 fail_seek: false,
                 stops: 0,
+                output_failed: false,
+                fail_rebuild: false,
+                rebuilds: 0,
+                suspended: false,
             }
         }
     }
@@ -895,6 +978,23 @@ mod tests {
             let failed = inner.stream_failed;
             inner.stream_failed = false;
             failed
+        }
+
+        fn take_output_failure(&self) -> bool {
+            std::mem::take(&mut lock(&self.state).output_failed)
+        }
+
+        fn rebuild_output(&mut self) -> io::Result<()> {
+            let mut inner = lock(&self.state);
+            inner.rebuilds += 1;
+            if inner.fail_rebuild {
+                return Err(io::Error::other("mock: no device"));
+            }
+            Ok(())
+        }
+
+        fn suspend_output(&mut self) {
+            lock(&self.state).suspended = true;
         }
 
         fn set_volume(&mut self, volume: f32) {
@@ -1917,5 +2017,58 @@ mod tests {
         assert!(lock(&state).paused);
         player.toggle();
         assert!(!lock(&state).paused);
+    }
+
+    fn playing_station() -> (Player, Arc<Mutex<MockInner>>) {
+        let (engine, state) = mock_engine();
+        let mut player = Player::new(engine);
+        let radio = station("A", "http://a");
+        player.play_station(&radio, std::slice::from_ref(&radio));
+        (player, state)
+    }
+
+    #[test]
+    fn verlorene_ausgabe_wird_unbemerkt_neu_aufgebaut() {
+        let (mut player, state) = playing_station();
+        lock(&state).output_failed = true;
+
+        let snapshot = player.state();
+
+        assert_eq!(lock(&state).rebuilds, 1);
+        assert!(snapshot.playing);
+        assert_eq!(snapshot.message, None);
+    }
+
+    #[test]
+    fn gescheiterter_neuaufbau_pausiert_und_resume_versucht_es_erneut() {
+        let (mut player, state) = playing_station();
+        lock(&state).output_failed = true;
+        lock(&state).fail_rebuild = true;
+
+        let snapshot = player.state();
+        assert!(snapshot.paused);
+        assert!(snapshot.message.is_some());
+        player.state();
+        assert_eq!(lock(&state).rebuilds, 1, "no retry on every poll");
+
+        player.toggle();
+        assert_eq!(lock(&state).rebuilds, 2);
+        assert!(lock(&state).paused, "still no device");
+
+        lock(&state).fail_rebuild = false;
+        player.resume();
+        assert!(!lock(&state).paused);
+        assert_eq!(lock(&state).rebuilds, 3);
+    }
+
+    #[test]
+    fn ausgabe_wird_nur_in_pause_angehalten() {
+        let (mut player, state) = playing_station();
+        player.suspend_output();
+        assert!(!lock(&state).suspended);
+
+        player.pause();
+        player.suspend_output();
+        assert!(lock(&state).suspended);
     }
 }

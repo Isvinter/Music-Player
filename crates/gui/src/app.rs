@@ -20,13 +20,14 @@ use core::player::{PlaybackEngine, Player, PlayerState};
 use core::playlist::{Playlist, PlaylistStore};
 use core::presets::PresetStore;
 use core::radio::{RadioStation, RadioStore};
+use core::settings::{Settings, SettingsStore};
 use eframe::egui;
 
 use crate::equalizer_panel;
 use crate::heading;
 use crate::playlist_panel;
 use crate::radio_panel;
-use crate::settings_panel::{self, Settings, SettingsStore};
+use crate::settings_panel;
 use crate::theme;
 use crate::transport;
 use crate::visualizer;
@@ -321,12 +322,12 @@ impl App {
         let settings_store = SettingsStore::default();
         let settings = match settings_store.load() {
             Ok(settings) => settings,
-            Err(crate::settings_panel::StoreError::Corrupt) => {
+            Err(core::settings::StoreError::Corrupt) => {
                 settings_status =
                     Some("Einstellungs-Datei ist beschädigt – Standardwerte geladen, Sicherung liegt als settings.json.corrupt vor.".to_owned());
                 Settings::default()
             }
-            Err(crate::settings_panel::StoreError::Io(error)) => {
+            Err(core::settings::StoreError::Io(error)) => {
                 settings_status = Some(format!(
                     "Einstellungen konnten nicht geladen werden: {error}"
                 ));
