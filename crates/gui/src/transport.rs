@@ -120,6 +120,13 @@ pub fn play_pause_icon(playing: bool) -> &'static str {
     }
 }
 
+/// Whether the play/pause button offers "pause": something is loaded and
+/// not paused, including while connecting and in the last seconds of a
+/// track, where `state.playing` is already `false`.
+pub fn offers_pause(state: &PlayerState) -> bool {
+    (state.current_track.is_some() || state.current_station.is_some()) && !state.paused
+}
+
 /// Shuffle icon: a plain text glyph, not a coloured emoji.
 pub fn shuffle_icon() -> &'static str {
     "⇄"
@@ -240,14 +247,15 @@ pub fn show_controls(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
             .add_enabled(
                 enabled.play_pause,
                 egui::Button::new(
-                    egui::RichText::new(play_pause_icon(state.playing)).color(theme::ACCENT_TEXT),
+                    egui::RichText::new(play_pause_icon(offers_pause(state)))
+                        .color(theme::ACCENT_TEXT),
                 )
                 .min_size(TRANSPORT_BUTTON_SIZE)
                 .corner_radius(theme::RADIUS_MD)
                 .fill(theme::ACCENT)
                 .stroke(egui::Stroke::new(1.0, theme::ACCENT)),
             )
-            .on_hover_text(if state.playing { "Pause" } else { "Play" })
+            .on_hover_text(if offers_pause(state) { "Pause" } else { "Play" })
             .clicked()
         {
             if has_loaded {
@@ -535,6 +543,7 @@ mod tests {
             position_secs: 0.0,
             duration_secs: None,
             playing: false,
+            paused: false,
             draining: false,
             volume: 1.0,
             shuffle: false,
@@ -742,5 +751,21 @@ mod tests {
             TransportEnabled::for_state(&state, false, false, false, true, BottomView::Radios);
         assert!(enabled.previous && enabled.next && enabled.play_pause);
         assert!(!enabled.shuffle && !enabled.repeat && !enabled.seek);
+    }
+
+    #[test]
+    fn pause_wird_auch_im_titelende_angeboten() {
+        let mut state = empty_state();
+        assert!(!offers_pause(&state));
+
+        // Decoder finished, tail still audible: `playing` is false.
+        state.current_track = Some(core::track::Track::from_path_fallback(
+            std::path::Path::new("/music/A.mp3"),
+        ));
+        state.draining = true;
+        assert!(offers_pause(&state));
+
+        state.paused = true;
+        assert!(!offers_pause(&state));
     }
 }
