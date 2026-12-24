@@ -16,6 +16,9 @@
 
 ## Aktueller Stand
 
-- Es gibt (Stand 2026-12-21) noch **kein `main`** lokal oder auf dem
-  Remote; `origin/HEAD` zeigt auf `origin/mp3-player`. `main` wird
-  bei der ersten Zusammenführung angelegt.
+- Standard-Branch ist `main` (Stand 2026-12-24), lokal und auf dem
+  Remote. Der frühere Branch `mp3-player` ist darin aufgegangen und
+  gelöscht.
+- Die iOS-App unter `ios/` lässt sich nur auf einem Mac bauen und
+  testen, siehe Abschnitt „iOS-App“ in der `README.md`. `crates/core`
+  und `crates/ffi` sind auch unter Linux testbar.
