@@ -53,12 +53,46 @@ fn equalizer_at_rate(gains_db: [f32; 10], sample_rate: u32) -> Equalizer {
     equalizer
 }
 
+/// Peak limiter for stereo-interleaved samples: boosted EQ bands may play
+/// louder, but never beyond full scale, where the device would clip.
+///
+/// The gain drops at once when a frame would exceed `1.0` and recovers
+/// smoothly; both channels share it, so the stereo image stays put.
+/// Signals within full scale pass unchanged.
+struct Limiter {
+    gain: f32,
+    /// Share of the gain reduction left after one frame.
+    release: f32,
+}
+
+impl Limiter {
+    const RELEASE_SECS: f32 = 0.2;
+
+    fn new(sample_rate: u32) -> Limiter {
+        Limiter {
+            gain: 1.0,
+            release: (-1.0 / (Self::RELEASE_SECS * sample_rate.max(1) as f32)).exp(),
+        }
+    }
+
+    fn process(&mut self, samples: &mut [f32]) {
+        for frame in samples.chunks_mut(2) {
+            self.gain = 1.0 - (1.0 - self.gain) * self.release;
+            let peak = frame.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+            if peak * self.gain > 1.0 {
+                self.gain = 1.0 / peak;
+            }
+            for sample in frame {
+                *sample *= self.gain;
+            }
+        }
+    }
+}
+
 /// DSP state shared between the owner thread and the cpal callback.
 struct DspState {
     equalizer: Equalizer,
-    /// Attenuation that makes room for boosted EQ bands, so a full-scale
-    /// signal does not clip.
-    headroom: f32,
+    limiter: Limiter,
     volume: f32,
 }
 
@@ -66,7 +100,7 @@ impl DspState {
     fn new(sample_rate: u32) -> DspState {
         DspState {
             equalizer: Equalizer::new(sample_rate),
-            headroom: 1.0,
+            limiter: Limiter::new(sample_rate),
             volume: 1.0,
         }
     }
@@ -84,7 +118,6 @@ impl DspState {
                 self.equalizer.set_gain(band, gain);
             }
         }
-        self.headroom = 1.0 / self.equalizer.peak_gain();
     }
 
     /// Rebuilds the equalizer at `sample_rate`, preserving its gains
@@ -96,16 +129,17 @@ impl DspState {
             return;
         }
         self.equalizer = equalizer_at_rate(self.equalizer.gains_db, sample_rate);
-        self.headroom = 1.0 / self.equalizer.peak_gain();
+        self.limiter = Limiter::new(sample_rate);
     }
 
-    /// Equalizer, then headroom and linear volume, in place.
+    /// Equalizer, linear volume, then the limiter, in place.
     fn process(&mut self, samples: &mut [f32]) {
         self.equalizer.process(samples);
-        let volume = self.volume * self.headroom;
+        let volume = self.volume;
         for sample in samples.iter_mut() {
             *sample *= volume;
         }
+        self.limiter.process(samples);
     }
 }
 
@@ -1077,5 +1111,24 @@ mod tests {
             samples
         };
         assert_eq!(render(true), render(false));
+    }
+
+    #[test]
+    fn eq_regler_hoch_macht_lauter() {
+        let level = |gain: f32, freq: f32| {
+            let mut eq = Equalizer::new(48_000);
+            eq.set_gain(1, gain);
+            let mut dsp = DspState::new(48_000);
+            dsp.set_eq(&eq);
+            let mut samples = stereo_sine(freq, 48_000, 48_000, 0.2);
+            dsp.process(&mut samples);
+            samples[48_000..]
+                .iter()
+                .fold(0.0_f32, |a, b| a.max(b.abs()))
+        };
+        assert!((0.39..0.41).contains(&level(6.0, 62.0)));
+        assert!(level(12.0, 62.0) > 0.75);
+        // The other frequencies keep their level.
+        assert!((0.19..0.21).contains(&level(12.0, 4000.0)));
     }
 }
