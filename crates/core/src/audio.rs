@@ -40,16 +40,29 @@ use symphonia::core::units::Time;
 /// `f32` samples (about 3 s at 44.1 kHz).
 const RING_BUFFER_CAPACITY: usize = 262_144;
 
-/// Maximum connection attempts for one URL (initial connect or one
-/// reconnect cycle) before the stream is reported as failed.
+/// Maximum failed attempts for a URL that never played stably before it
+/// is reported as failed.
 const MAX_URL_ATTEMPTS: u32 = 3;
-/// Backoff before the second URL attempt; doubles for each later retry
-/// (1 s, then 2 s).
+/// Backoff before the second URL attempt; doubles for each later retry up
+/// to [`URL_RETRY_MAX`].
+#[cfg(not(test))]
 const URL_RETRY_BASE: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const URL_RETRY_BASE: Duration = Duration::from_millis(500);
+const URL_RETRY_MAX: Duration = Duration::from_secs(8);
+/// How long a station that has played stably is retried after a drop.
+/// Bridges dead spots and the switch from Wi-Fi to mobile data.
+#[cfg(not(test))]
+const URL_RECONNECT_WINDOW: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const URL_RECONNECT_WINDOW: Duration = Duration::from_secs(3);
 /// A URL connection that lasted this long counts as stable: its drop
-/// starts a fresh attempt budget. Dropping earlier uses up an attempt,
-/// so a server that keeps hanging up is not retried forever.
+/// starts a fresh [`RetryBudget`]. Dropping earlier counts as a failed
+/// attempt, so a server that keeps hanging up is not retried forever.
+#[cfg(not(test))]
 const URL_STABLE_AFTER: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const URL_STABLE_AFTER: Duration = Duration::from_secs(1);
 /// A stream that delivers no data for this long is considered dead.
 #[cfg(not(test))]
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -666,29 +679,60 @@ fn wait_for_command(
     }
 }
 
-/// Tries to open `url` until [`MAX_URL_ATTEMPTS`] `failures` have added
-/// up, waiting [`URL_RETRY_BASE`] (doubling) after each failure. The
-/// caller keeps `failures` across short-lived connections. A newer
-/// generation or a queued command aborts the connect at any point; the
-/// command is parked in `pending_command`.
+/// How often and how long a URL is still retried.
+#[derive(Default)]
+struct RetryBudget {
+    failures: u32,
+    /// Set once the station has played stably: retry until then instead
+    /// of counting failures.
+    until: Option<Instant>,
+}
+
+impl RetryBudget {
+    fn after_stable_connection() -> RetryBudget {
+        RetryBudget {
+            failures: 0,
+            until: Some(Instant::now() + URL_RECONNECT_WINDOW),
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        match self.until {
+            Some(until) => self.failures > 0 && Instant::now() >= until,
+            None => self.failures >= MAX_URL_ATTEMPTS,
+        }
+    }
+
+    /// Wait before the next attempt.
+    fn backoff(&self) -> Duration {
+        if self.failures == 0 {
+            return Duration::ZERO;
+        }
+        let doublings = (self.failures - 1).min(16);
+        URL_RETRY_BASE
+            .saturating_mul(1 << doublings)
+            .min(URL_RETRY_MAX)
+    }
+}
+
+/// Tries to open `url` until `budget` is exhausted, waiting longer after
+/// each failure. The caller keeps the budget across short-lived
+/// connections. A newer generation or a queued command aborts the connect
+/// at any point; the command is parked in `pending_command`.
 fn connect_url_with_retries(
     url: &str,
     shared: &Arc<Mutex<SharedState>>,
     generation: u64,
     rx: &Receiver<Command>,
     pending_command: &mut Option<Command>,
-    failures: &mut u32,
+    budget: &mut RetryBudget,
 ) -> ConnectOutcome {
     let cancelled: Cancelled = {
         let shared = Arc::clone(shared);
         Arc::new(move || shared.lock().unwrap().generation != generation)
     };
-    while *failures < MAX_URL_ATTEMPTS {
-        let backoff = match *failures {
-            0 => Duration::ZERO,
-            count => URL_RETRY_BASE.saturating_mul(1 << (count - 1)),
-        };
-        match wait_for_command(rx, backoff) {
+    while !budget.is_exhausted() {
+        match wait_for_command(rx, budget.backoff()) {
             Ok(command) => {
                 *pending_command = Some(command);
                 return ConnectOutcome::Aborted;
@@ -704,7 +748,7 @@ fn connect_url_with_retries(
         }
         match opened {
             Ok(opened) => return ConnectOutcome::Connected(opened),
-            Err(_) => *failures += 1,
+            Err(_) => budget.failures += 1,
         }
     }
     ConnectOutcome::Exhausted
@@ -725,10 +769,9 @@ fn run_decoder_thread(
     let mut generation: u64 = 0;
     let mut scratch = vec![0.0_f32; PACKET_BUFFER_SAMPLES];
     let mut pending_command: Option<Command> = None;
-    // When the current URL connection was established, and how many
-    // attempts have failed since the last stable one.
+    // When the current URL connection was established.
     let mut connected_at = Instant::now();
-    let mut url_failures = 0;
+    let mut url_budget = RetryBudget::default();
 
     loop {
         // Commands take priority over decoding.
@@ -740,7 +783,7 @@ fn run_decoder_thread(
                 Command::Play { source, reply } => {
                     generation = shared.lock().unwrap().generation;
                     ended = false;
-                    url_failures = 0;
+                    url_budget = RetryBudget::default();
                     match source {
                         PlaySource::File(path) => match Decoder::open(&path) {
                             Ok(opened) => {
@@ -789,7 +832,7 @@ fn run_decoder_thread(
                                 generation,
                                 &rx,
                                 &mut pending_command,
-                                &mut url_failures,
+                                &mut url_budget,
                             ) {
                                 ConnectOutcome::Connected(opened) => {
                                     let mut state = shared.lock().unwrap();
@@ -890,9 +933,9 @@ fn run_decoder_thread(
                         continue;
                     }
                     if connected_at.elapsed() >= URL_STABLE_AFTER {
-                        url_failures = 0;
+                        url_budget = RetryBudget::after_stable_connection();
                     } else {
-                        url_failures += 1;
+                        url_budget.failures += 1;
                     }
                     {
                         let mut state = shared.lock().unwrap();
@@ -905,7 +948,7 @@ fn run_decoder_thread(
                         generation,
                         &rx,
                         &mut pending_command,
-                        &mut url_failures,
+                        &mut url_budget,
                     ) {
                         ConnectOutcome::Connected(opened) => {
                             let mut state = shared.lock().unwrap();
@@ -2057,5 +2100,53 @@ mod tests {
             total
         };
         assert_eq!(count(true), count(false));
+    }
+
+    /// Streams for a bit longer than `URL_STABLE_AFTER`, then drops every
+    /// connection until `outage` has passed, then streams again.
+    fn serve_with_outage(outage: Duration) -> String {
+        let started = Mutex::new(None::<Instant>);
+        let (url, _) = serve(move |index, mut stream| {
+            if index == 0 {
+                send_stream_part(&mut stream, usize::MAX);
+                std::thread::sleep(URL_STABLE_AFTER + Duration::from_millis(200));
+                *started.lock().unwrap() = Some(Instant::now());
+            } else if started
+                .lock()
+                .unwrap()
+                .is_some_and(|at| at.elapsed() >= outage)
+            {
+                send_stream_part(&mut stream, usize::MAX);
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn stabiler_sender_uebersteht_laengeren_netzausfall() {
+        let url = serve_with_outage(URL_RETRY_BASE * 4);
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        assert!(drain_until(&mut source, Duration::from_secs(10), |s| s
+            .is_reconnecting()));
+
+        assert!(
+            drain_until(&mut source, Duration::from_secs(10), |s| s.is_playing()),
+            "a stable station must survive a longer outage"
+        );
+        assert!(!source.take_stream_failed());
+    }
+
+    #[test]
+    fn dauerhaft_verlorener_sender_wird_irgendwann_gemeldet() {
+        let url = serve_with_outage(Duration::from_secs(3600));
+        let mut source = AudioSource::new();
+        source.play(&PlaySource::Url(url)).expect("accepted");
+        assert!(drain_until(&mut source, Duration::from_secs(10), |s| s
+            .is_reconnecting()));
+
+        assert!(drain_until(&mut source, Duration::from_secs(20), |s| s
+            .take_stream_failed()));
     }
 }
