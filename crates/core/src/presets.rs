@@ -48,6 +48,7 @@ pub fn builtin_presets() -> Vec<EqPreset> {
 /// by the settings file (Task 13), which embeds it in the settings JSON;
 /// this type is only serializable and keeps in-memory behaviour.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PresetStore {
     pub user_presets: Vec<EqPreset>,
     pub default_name: Option<String>,

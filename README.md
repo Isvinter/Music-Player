@@ -76,7 +76,8 @@ gespeichert (`dirs::data_dir()/mp3_player/`; auf Linux üblicherweise
 Alle Dateien werden atomar geschrieben (Temporärdatei + Umbenennen);
 eine fehlende Datei ergibt den leeren Standardzustand, eine defekte
 JSON lässt die App mit leeren Playlists / Standard-Einstellungen
-starten. Die MP3-Rohdateien werden nie verändert.
+starten. Die defekte Datei bleibt dabei als `<Datei>.corrupt`
+erhalten. Die MP3-Rohdateien werden nie verändert.
 
 ## Projektstruktur
 

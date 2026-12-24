@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use core::presets::PresetStore;
+use core::storage::set_aside;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +25,10 @@ use crate::theme;
 pub const VISUALIZER_BAR_CHOICES: [usize; 3] = [16, 32, 64];
 
 /// On-disk settings snapshot: visualizer options, volume memory and the
-/// user EQ presets (with their default).
+/// user EQ presets (with their default). Missing fields take their
+/// default, so files written by older versions stay valid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub visualizer_bars: usize,
     pub visualizer_gradient: bool,
@@ -119,15 +122,22 @@ impl SettingsStore {
 
     /// Loads the settings. A missing file is not an error and yields the
     /// defaults; invalid JSON yields [`StoreError::Corrupt`]. Loaded
-    /// values are normalized (see [`Settings::normalized`]).
+    /// values are normalized (see [`Settings::normalized`]). A file that
+    /// cannot be loaded is kept as `<file>.corrupt`.
     pub fn load(&self) -> Result<Settings, StoreError> {
         let contents = match std::fs::read(&self.path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
-            Err(error) => return Err(StoreError::from(error)),
+            Err(error) => {
+                set_aside(&self.path);
+                return Err(StoreError::from(error));
+            }
         };
         Ok(serde_json::from_slice::<Settings>(&contents)
-            .map_err(|_| StoreError::Corrupt)?
+            .map_err(|_| {
+                set_aside(&self.path);
+                StoreError::Corrupt
+            })?
             .normalized())
     }
 
@@ -390,5 +400,38 @@ mod tests {
             settings,
             "user presets and default must survive the file round trip"
         );
+    }
+
+    #[test]
+    fn fehlende_felder_verwerfen_die_einstellungen_nicht() {
+        let dir = temp_dir();
+        let path = dir.path.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"volume":0.4,"preset_store":{"user_presets":[{"name":"Mein","gains_db":[1,0,0,0,0,0,0,0,0,0]}]}}"#,
+        )
+        .expect("fixture should be writable");
+
+        let loaded = SettingsStore::new(&path).load().expect("old file loads");
+
+        assert_eq!(loaded.volume, 0.4);
+        assert_eq!(loaded.visualizer_bars, 32);
+        assert_eq!(loaded.preset_store.user_presets[0].name, "Mein");
+    }
+
+    #[test]
+    fn korrupte_einstellungen_bleiben_nach_speichern_erhalten() {
+        let dir = temp_dir();
+        let path = dir.path.join("settings.json");
+        std::fs::write(&path, "{ broken").expect("fixture should be writable");
+        let store = SettingsStore::new(&path);
+        assert!(store.load().is_err());
+        store.save(&Settings::default()).expect("save");
+
+        let kept = std::fs::read_dir(&dir.path)
+            .expect("dir")
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .any(|text| text == "{ broken");
+        assert!(kept, "the corrupt file must survive as a backup");
     }
 }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::storage::set_aside;
 use crate::track::Track;
 
 /// A named, ordered collection of tracks.
@@ -129,14 +130,21 @@ impl PlaylistStore {
     }
 
     /// Loads all playlists. A missing file is not an error and yields an
-    /// empty list; invalid JSON yields [`StoreError::Corrupt`].
+    /// empty list; invalid JSON yields [`StoreError::Corrupt`]. A
+    /// file that cannot be loaded is kept as `<file>.corrupt`.
     pub fn load(&self) -> Result<Vec<Playlist>, StoreError> {
         let contents = match std::fs::read(&self.path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(StoreError::from(error)),
+            Err(error) => {
+                set_aside(&self.path);
+                return Err(StoreError::from(error));
+            }
         };
-        serde_json::from_slice(&contents).map_err(|_| StoreError::Corrupt)
+        serde_json::from_slice(&contents).map_err(|_| {
+            set_aside(&self.path);
+            StoreError::Corrupt
+        })
     }
 
     /// Writes `playlists` as JSON atomically: the content is written to
@@ -330,5 +338,27 @@ mod tests {
             store.load().expect("load should succeed"),
             Vec::<Playlist>::new()
         );
+    }
+
+    #[test]
+    fn speichern_nach_korrupter_datei_bewahrt_das_original() {
+        let dir = temp_dir();
+        let path = dir.path.join("playlists.json");
+        let store = PlaylistStore::new(&path);
+        // Twice, so a second corruption must not overwrite the first copy.
+        for contents in ["{ broken one", "{ broken two"] {
+            std::fs::write(&path, contents).expect("fixture should be writable");
+            assert!(matches!(store.load(), Err(StoreError::Corrupt)));
+            store.save(&[Playlist::new("Neu")]).expect("save");
+        }
+
+        assert_eq!(store.load().expect("new file loads").len(), 1);
+        let mut kept: Vec<String> = std::fs::read_dir(&dir.path)
+            .expect("dir")
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .filter(|text| text.contains("broken"))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["{ broken one", "{ broken two"]);
     }
 }
