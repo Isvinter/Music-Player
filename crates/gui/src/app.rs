@@ -464,6 +464,7 @@ impl App {
             remember_volume: self.remember_volume,
             volume: self.last_volume,
             preset_store: self.preset_store.clone(),
+            eq_gains: None,
             playlist_columns: self.playlist_columns,
             radio_columns: self.radio_columns,
         };
@@ -821,7 +822,7 @@ impl eframe::App for App {
         // when the current one has finished.
         let state = self.player.state();
         if let Some(ref message) = state.message {
-            self.last_message = Some(message.clone());
+            self.last_message = Some(message.to_string());
         }
         // Repaint while playing, at about 30 fps, so the seek bar and
         // the visualizer keep moving — and while `draining`: the

@@ -14,5 +14,6 @@ pub mod presets;
 pub mod queue;
 pub mod radio;
 pub mod settings;
+pub mod spectrum;
 pub mod storage;
 pub mod track;

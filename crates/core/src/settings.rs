@@ -32,6 +32,10 @@ pub struct Settings {
     pub remember_volume: bool,
     pub volume: f32,
     pub preset_store: PresetStore,
+    /// Last equalizer curve. The desktop app starts with the default
+    /// preset instead and leaves this unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eq_gains: Option<[f32; 10]>,
     /// Widths of the playlist columns artist, album and duration.
     pub playlist_columns: [f32; 3],
     /// Widths of the radio columns genre and URL.
@@ -46,6 +50,7 @@ impl Default for Settings {
             remember_volume: false,
             volume: 1.0,
             preset_store: PresetStore::default(),
+            eq_gains: None,
             playlist_columns: [190.0, 190.0, 64.0],
             radio_columns: [160.0, 360.0],
         }
@@ -352,6 +357,7 @@ mod tests {
         let dir = temp_dir();
         let store = SettingsStore::new(dir.path.join("settings.json"));
         let mut settings = Settings {
+            eq_gains: Some([1.0; 10]),
             playlist_columns: [250.0, 120.0, 70.0],
             radio_columns: [90.0, 300.0],
             ..Settings::default()
@@ -373,5 +379,19 @@ mod tests {
         let mut stored = [f32::NAN, -5.0, 120.0];
         sanitize_widths(&mut stored, &[190.0, 191.0, 64.0]);
         assert_eq!(stored, [190.0, 191.0, 120.0]);
+    }
+
+    #[test]
+    fn eq_kurve_wird_nur_gespeichert_wenn_gesetzt() {
+        let plain = serde_json::to_string(&Settings::default()).expect("json");
+        assert!(!plain.contains("eq_gains"), "desktop file stays as it was");
+
+        let settings = Settings {
+            eq_gains: Some([3.0; 10]),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("json");
+        let loaded: Settings = serde_json::from_str(&json).expect("settings");
+        assert_eq!(loaded.eq_gains, Some([3.0; 10]));
     }
 }
