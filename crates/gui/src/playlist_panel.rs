@@ -28,6 +28,7 @@ use core::playlist::Playlist;
 use eframe::egui;
 
 use crate::app::App;
+use crate::columns;
 use crate::{theme, transport};
 
 /// Row height (sans inter-row spacing) used by `show_rows`; every row
@@ -212,35 +213,16 @@ fn row_rect_for_target(
 }
 
 const GRIP_WIDTH: f32 = 28.0;
-const ARTIST_WIDTH: f32 = 190.0;
-const ALBUM_WIDTH: f32 = 190.0;
-const DURATION_WIDTH: f32 = 64.0;
 const REMOVE_WIDTH: f32 = 36.0;
 
-/// Fixed column widths; only the title column stretches.
-#[derive(Debug, Clone, Copy)]
-struct ColumnWidths {
-    grip: f32,
-    title: f32,
-    artist: f32,
-    album: f32,
-    duration: f32,
-    remove: f32,
-}
-
-fn column_widths(available: f32, spacing_x: f32) -> ColumnWidths {
-    let fixed = GRIP_WIDTH + ARTIST_WIDTH + ALBUM_WIDTH + DURATION_WIDTH + REMOVE_WIDTH;
-    // Reserve the five inter-cell gaps and the row Frame's 4+4 px
-    // inner margins, so the ✕ column is not clipped by the
-    // `ScrollArea` viewport.
-    ColumnWidths {
-        grip: GRIP_WIDTH,
-        title: (available - fixed - 5.0 * spacing_x - 8.0).max(80.0),
-        artist: ARTIST_WIDTH,
-        album: ALBUM_WIDTH,
-        duration: DURATION_WIDTH,
-        remove: REMOVE_WIDTH,
-    }
+/// Widths of title, artist, album and duration for a row of `available`
+/// width; `stored` holds the user's widths of the last three.
+fn column_widths(stored: &[f32; 3], available: f32, spacing_x: f32) -> Vec<f32> {
+    // Reserve the grip and ✕ columns, the five inter-cell gaps and the
+    // row Frame's 4+4 px inner margins, so the ✕ column is not clipped
+    // by the `ScrollArea` viewport.
+    let reserved = GRIP_WIDTH + REMOVE_WIDTH + 5.0 * spacing_x + 8.0;
+    columns::fit_columns(stored, available - reserved)
 }
 
 /// Whether `path` has a `.mp3` extension (case-insensitive).
@@ -371,28 +353,6 @@ fn text_cell(ui: &mut egui::Ui, width: f32, rich: egui::RichText) -> egui::Respo
         response
     })
     .inner
-}
-
-fn header_cell(ui: &mut egui::Ui, width: f32, text: &str) {
-    ui.allocate_ui(egui::vec2(width, ROW_HEIGHT), |ui| {
-        ui.set_width(width);
-        ui.label(
-            egui::RichText::new(text)
-                .strong()
-                .color(theme::TEXT_SECONDARY),
-        );
-    });
-}
-
-fn show_header(ui: &mut egui::Ui, widths: ColumnWidths) {
-    ui.horizontal(|ui| {
-        header_cell(ui, widths.grip, "");
-        header_cell(ui, widths.title, "Titel");
-        header_cell(ui, widths.artist, "Künstler");
-        header_cell(ui, widths.album, "Album");
-        header_cell(ui, widths.duration, "Dauer");
-        header_cell(ui, widths.remove, "");
-    });
 }
 
 fn show_toolbar(ui: &mut egui::Ui, app: &mut App) {
@@ -720,8 +680,25 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
     app.selection
         .retain_valid(app.playlists[selected_index].tracks.len());
 
-    let widths = column_widths(ui.available_width(), ui.spacing().item_spacing.x);
-    show_header(ui, widths);
+    let mut widths = column_widths(
+        &app.playlist_columns,
+        ui.available_width(),
+        ui.spacing().item_spacing.x,
+    );
+    let header = columns::show_header(
+        ui,
+        "playlist",
+        Some(GRIP_WIDTH),
+        &["Titel", "Künstler", "Album", "Dauer"],
+        REMOVE_WIDTH,
+        &mut widths,
+    );
+    if header.changed {
+        app.playlist_columns.copy_from_slice(&widths[1..]);
+    }
+    if header.released {
+        app.persist_settings();
+    }
 
     let total = app.playlists[selected_index].tracks.len();
     if total == 0 {
@@ -826,7 +803,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                     let (row_inner, dropped) = ui.dnd_drop_zone(frame, |ui| {
                         ui.set_height(ROW_HEIGHT);
                         ui.horizontal(|ui| {
-                            fixed_cell(ui, widths.grip, |ui| {
+                            fixed_cell(ui, GRIP_WIDTH, |ui| {
                                 ui.dnd_drag_source(
                                     egui::Id::unique(("playlist_drag", index)),
                                     index,
@@ -850,24 +827,24 @@ pub fn show(ui: &mut egui::Ui, app: &mut App, state: &PlayerState) {
                             } else if is_current {
                                 title_rich = title_rich.color(theme::TEXT_PRIMARY);
                             }
-                            let title_response = text_cell(ui, widths.title, title_rich);
+                            let title_response = text_cell(ui, widths[0], title_rich);
                             let artist_response = text_cell(
                                 ui,
-                                widths.artist,
+                                widths[1],
                                 egui::RichText::new(or_dash(&track.artist)),
                             );
                             let album_response = text_cell(
                                 ui,
-                                widths.album,
+                                widths[2],
                                 egui::RichText::new(or_dash(&track.album)),
                             );
                             let duration_response = text_cell(
                                 ui,
-                                widths.duration,
+                                widths[3],
                                 egui::RichText::new(format_duration(track)),
                             );
 
-                            let remove_response = fixed_cell(ui, widths.remove, |ui| {
+                            let remove_response = fixed_cell(ui, REMOVE_WIDTH, |ui| {
                                 ui.add(
                                     egui::Button::new(
                                         egui::RichText::new("✕").color(theme::TEXT_PRIMARY),
@@ -1072,15 +1049,8 @@ mod tests {
 
     #[test]
     fn spaltenbreiten_lassen_abstand_und_frame_rand_fuer_die_loeschspalte() {
-        let widths = column_widths(1000.0, 10.0);
-        let total = widths.grip
-            + widths.title
-            + widths.artist
-            + widths.album
-            + widths.duration
-            + widths.remove
-            + 5.0 * 10.0
-            + 8.0;
+        let widths = column_widths(&[190.0, 190.0, 64.0], 1000.0, 10.0);
+        let total = GRIP_WIDTH + widths.iter().sum::<f32>() + REMOVE_WIDTH + 5.0 * 10.0 + 8.0;
         assert!(
             (total - 1000.0).abs() < 0.01,
             "✕-Spalte muss ins Panel passen: {total}"

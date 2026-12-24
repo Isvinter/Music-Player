@@ -254,6 +254,10 @@ pub struct App {
     pub settings_store: SettingsStore,
     /// Whether the last volume should be restored at startup.
     pub remember_volume: bool,
+    /// Column widths of the playlist (artist, album, duration) and the
+    /// radio list (genre, URL); persisted in the settings.
+    pub playlist_columns: [f32; 3],
+    pub radio_columns: [f32; 2],
     /// Last volume forwarded via [`App::set_volume`]; persisted when
     /// `remember_volume` is on.
     pub last_volume: f32,
@@ -372,6 +376,8 @@ impl App {
             preset_store: settings.preset_store,
             settings_store,
             remember_volume: settings.remember_volume,
+            playlist_columns: settings.playlist_columns,
+            radio_columns: settings.radio_columns,
             last_volume,
             settings_status,
             eq_status: None,
@@ -457,6 +463,8 @@ impl App {
             remember_volume: self.remember_volume,
             volume: self.last_volume,
             preset_store: self.preset_store.clone(),
+            playlist_columns: self.playlist_columns,
+            radio_columns: self.radio_columns,
         };
         match self.settings_store.save(&settings) {
             Ok(()) => true,

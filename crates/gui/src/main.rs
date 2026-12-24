@@ -1,4 +1,5 @@
 mod app;
+mod columns;
 mod equalizer_panel;
 mod heading;
 mod playlist_panel;

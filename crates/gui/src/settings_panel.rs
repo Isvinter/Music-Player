@@ -18,6 +18,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
+use crate::columns;
 use crate::heading;
 use crate::theme;
 
@@ -35,6 +36,10 @@ pub struct Settings {
     pub remember_volume: bool,
     pub volume: f32,
     pub preset_store: PresetStore,
+    /// Widths of the playlist columns artist, album and duration.
+    pub playlist_columns: [f32; 3],
+    /// Widths of the radio columns genre and URL.
+    pub radio_columns: [f32; 2],
 }
 
 impl Default for Settings {
@@ -45,6 +50,8 @@ impl Default for Settings {
             remember_volume: false,
             volume: 1.0,
             preset_store: PresetStore::default(),
+            playlist_columns: [190.0, 190.0, 64.0],
+            radio_columns: [160.0, 360.0],
         }
     }
 }
@@ -62,6 +69,9 @@ impl Settings {
         } else {
             1.0
         };
+        let defaults = Settings::default();
+        columns::sanitize(&mut self.playlist_columns, &defaults.playlist_columns);
+        columns::sanitize(&mut self.radio_columns, &defaults.radio_columns);
         self
     }
 }
@@ -325,6 +335,7 @@ mod tests {
                 }],
                 default_name: Some("Mein".to_owned()),
             },
+            ..Settings::default()
         }
     }
 
@@ -433,5 +444,26 @@ mod tests {
             .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
             .any(|text| text == "{ broken");
         assert!(kept, "the corrupt file must survive as a backup");
+    }
+
+    #[test]
+    fn spaltenbreiten_ueberstehen_neustart_und_defekte_werte() {
+        let dir = temp_dir();
+        let store = SettingsStore::new(dir.path.join("settings.json"));
+        let mut settings = Settings {
+            playlist_columns: [250.0, 120.0, 70.0],
+            radio_columns: [90.0, 300.0],
+            ..Settings::default()
+        };
+        store.save(&settings).expect("save");
+        assert_eq!(store.load().expect("load"), settings);
+
+        settings.radio_columns = [-1.0, 300.0];
+        store.save(&settings).expect("save");
+        let loaded = store.load().expect("load");
+        assert_eq!(
+            loaded.radio_columns,
+            [Settings::default().radio_columns[0], 300.0]
+        );
     }
 }
